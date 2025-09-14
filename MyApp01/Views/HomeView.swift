@@ -1,0 +1,764 @@
+import SwiftUI
+import UIKit
+import Charts
+#if canImport(Supabase)
+import Supabase
+#endif
+
+struct HomeView: View {
+    var onSignOut: () -> Void
+
+    @State private var revenue: Double = 0
+    @State private var orders: Int = 0
+    @State private var selectedDate: Date = Date()
+    @State private var topLocations: [TopLocation] = []
+    @State private var isLoading: Bool = false
+    @State private var loadError: String?
+    @State private var searchText: String = ""
+    @State private var weeklyAll: [DailyPoint] = []
+    @State private var weeklyByLoc: [String: [DailyPoint]] = [:]
+    @State private var selectedLocCode: String? = nil
+    @State private var userId: UUID? = nil
+    @State private var configurations: [BiapiConfiguration] = []
+    @State private var selectedConfiguration: BiapiConfiguration? = nil
+    @State private var showConfigPicker: Bool = false
+    @State private var isLoadingConfigs: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    // Config selector / indicator (with brand banner)
+                    if let config = selectedConfiguration {
+                        ZStack {
+                            // Centered brand overlay
+                            brandBanner(for: config)
+                                .frame(height: 16)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                .allowsHitTesting(false)
+
+                            // Main content
+                            HStack(spacing: 10) {
+                                Image(systemName: "gearshape.fill").foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(config.configuration_name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(config.org_identifier)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .textCase(.uppercase)
+                                        .monospaced()
+                                }
+                                Spacer()
+                                Button("Cambia") {
+                                    Task { await presentConfigurationPicker() }
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                            .padding(12)
+                        }
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.secondary.opacity(0.08)))
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Caricamento configurazioni…")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.top, 8)
+                    }
+
+                    DateControlsView(date: $selectedDate)
+                    KPIGrid(revenue: displayedRevenue, orders: displayedOrders, averageCheck: displayedOrders > 0 ? displayedRevenue / Double(displayedOrders) : 0)
+
+                    if !filteredLocations.isEmpty {
+                        SectionHeader(title: "Top Location")
+                        let rowHeight: CGFloat = 56
+                        let visibleRows = min(filteredLocations.count, 3)
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(filteredLocations.enumerated()), id: \.1.code) { index, loc in
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Image(systemName: "mappin.and.ellipse").foregroundColor(.indigo)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(loc.name).font(.body.weight(.semibold))
+                                            Text(loc.code)
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .textCase(.uppercase)
+                                                .monospaced()
+                                        }
+                                        Spacer()
+                                        Text(loc.revenue.formatted(.currency(code: "EUR").precision(.fractionLength(0))))
+                                            .font(.callout.weight(.semibold))
+                                            .monospacedDigit()
+                                    }
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 6)
+                                    .contentShape(Rectangle())
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(selectedLocCode == loc.code ? Color.accentColor.opacity(0.08) : Color.clear)
+                                    )
+                                    .onTapGesture {
+                                        if selectedLocCode == loc.code { selectedLocCode = nil } else { selectedLocCode = loc.code }
+                                    }
+                                    if index < filteredLocations.count - 1 {
+                                        Divider().padding(.leading, 28)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: CGFloat(visibleRows) * rowHeight)
+                        .padding(.vertical, 6)
+                    }
+
+                    HStack {
+                        SectionHeader(title: "Tendenza Settimanale")
+                        Spacer()
+                        if let code = selectedLocCode {
+                            Text(code)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.06), lineWidth: 1))
+                                .onTapGesture { selectedLocCode = nil }
+                        }
+                    }
+                    WeeklyTrendCard(points: trendPoints)
+                        .frame(height: 180)
+                        .padding()
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(.thinMaterial))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                        .onTapGesture { if selectedLocCode != nil { selectedLocCode = nil } }
+                    if isLoading { ProgressView().padding(.top, 4) }
+                    if let loadError { Text(loadError).foregroundColor(.red).font(.footnote) }
+                }
+                .padding()
+            }
+            .refreshable { await ensureConfigurationAndLoad() }
+            .navigationTitle("Dashboard")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    HStack(spacing: 8) {
+                        UserAvatarView(url: userAvatarURL, initials: userInitials)
+                        Button(action: onSignOut) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .task { await ensureConfigurationAndLoad() }
+            .onChange(of: selectedDate) { _, _ in Task { await reloadData() } }
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Cerca location o codice")
+            .sheet(isPresented: $showConfigPicker) { configurationPicker }
+        }
+    }
+}
+
+// MARK: - Date Controls
+private struct DateControlsView: View {
+    @Binding var date: Date
+    @State private var showPicker: Bool = false
+    @State private var draftDate: Date = Date()
+
+    var body: some View {
+        HStack(spacing: 10) {
+            CircleIconButton(systemName: "chevron.left", size: 28) { shiftDate(by: -1) }
+
+            Button {
+                draftDate = date
+                showPicker.toggle()
+            } label: {
+                Text(compact(date))
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+            }
+            .sheet(isPresented: $showPicker) {
+                NavigationStack {
+                    VStack {
+                        DatePicker("", selection: $draftDate, displayedComponents: .date)
+                            .datePickerStyle(.graphical)
+                            .labelsHidden()
+                            .padding()
+                        Spacer(minLength: 0)
+                    }
+                    .navigationTitle("Seleziona data")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Annulla") { showPicker = false }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("OK") {
+                                date = draftDate
+                                showPicker = false
+                            }
+                            .bold()
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+
+            CircleIconButton(systemName: "chevron.right", size: 28) { shiftDate(by: 1) }
+
+            Spacer(minLength: 8)
+
+            QuickButton(title: "Today", isActive: Calendar.current.isDateInToday(date)) { date = Date() }
+            QuickButton(title: "Yesterday", isActive: Calendar.current.isDateInYesterday(date)) { date = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? date }
+        }
+    }
+
+    private func shiftDate(by days: Int) {
+        if let newDate = Calendar.current.date(byAdding: .day, value: days, to: date) {
+            date = newDate
+        }
+    }
+
+    private func compact(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "it_IT")
+        fmt.dateFormat = "dd MMM yyyy" // es: 16 set 2025
+        return fmt.string(from: date)
+    }
+}
+
+private struct CircleIconButton: View {
+    let systemName: String
+    var size: CGFloat = 34
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.subheadline.weight(.semibold))
+                .frame(width: size, height: size)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct QuickButton: View {
+    let title: String
+    var isActive: Bool = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minWidth: 56)
+                .background(
+                    Capsule(style: .circular)
+                        .fill(isActive ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.12))
+                )
+                .overlay(
+                    Capsule(style: .circular)
+                        .stroke(isActive ? Color.accentColor : Color.clear, lineWidth: 1)
+                )
+                .foregroundColor(isActive ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct KPIGrid: View {
+    let revenue: Double
+    let orders: Int
+    let averageCheck: Double
+
+    var body: some View {
+        // Adaptive per migliore leggibilità e allineamento su vari dispositivi
+        let columns = [GridItem(.adaptive(minimum: 130), spacing: 12, alignment: .top)]
+        LazyVGrid(columns: columns, spacing: 12) {
+            KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green)
+            KPI(title: "Ordini", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
+            KPI(title: "Scontrino medio", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
+            KPI(title: "Work in progress", value: "—", icon: "testtube.2", color: .orange)
+        }
+    }
+}
+
+private struct KPI: View {
+    let title: String
+    let value: String
+    let icon: String
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill(color.opacity(0.15))
+                    Image(systemName: icon)
+                        .foregroundColor(color)
+                }
+                .frame(width: 28, height: 28)
+                Spacer()
+            }
+            Text(title)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold))
+                .fontDesign(.rounded)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(14)
+        .frame(minHeight: 110, maxHeight: 110, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(.thinMaterial))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+}
+
+private struct SectionHeader: View {
+    let title: String
+    var body: some View {
+        HStack {
+            Text(title).font(.headline)
+            Spacer()
+        }
+        .padding(.top, 8)
+    }
+}
+
+private struct LinePlaceholder: View {
+    var body: some View {
+        GeometryReader { geo in
+            Path { path in
+                let w = geo.size.width
+                let h = geo.size.height
+                let points = stride(from: 0.0, through: 1.0, by: 0.1).map { t -> CGPoint in
+                    let x = CGFloat(t) * w
+                    let y = h * (0.5 + 0.35 * CGFloat(sin(t * .pi * 2)))
+                    return CGPoint(x: x, y: y)
+                }
+                guard let first = points.first else { return }
+                path.move(to: first)
+                for p in points.dropFirst() { path.addLine(to: p) }
+            }
+            .stroke(LinearGradient(colors: [.blue, .purple], startPoint: .leading, endPoint: .trailing), lineWidth: 2)
+        }
+    }
+}
+
+struct HomeView_Previews: PreviewProvider {
+    static var previews: some View {
+        HomeView(onSignOut: {})
+    }
+}
+
+// MARK: - Data Loading
+extension HomeView {
+    private func reloadData() async {
+        #if DEBUG
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"; print("[Home] Reload for date=\(fmt.string(from: selectedDate))")
+        #endif
+        isLoading = true
+        loadError = nil
+        defer { isLoading = false }
+        do {
+            guard let uid = userId, let config = selectedConfiguration else {
+                await ensureConfigurationAndLoad()
+                return
+            }
+            let configId = config.id
+            async let salesTask = DataService.shared.fetchSales(businessDate: selectedDate, userId: uid.uuidString, configurationId: configId)
+            async let weeklyTask = DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: configId)
+            let data = try await salesTask
+            let series = try await weeklyTask
+            revenue = data.revenue
+            orders = data.orders
+            topLocations = data.topLocations
+            weeklyAll = series.all
+            weeklyByLoc = series.byLocation
+            #if DEBUG
+            print("[Home] KPI revenue=\(revenue) orders=\(orders) avg=\(orders > 0 ? revenue/Double(orders) : 0)")
+            #endif
+        } catch {
+            // Se non troviamo dati o c'è un errore, azzeriamo i valori
+            revenue = 0
+            orders = 0
+            topLocations = []
+            weeklyAll = []
+            weeklyByLoc = [:]
+            loadError = error.localizedDescription
+            #if DEBUG
+            print("[Home] Load error: \(error.localizedDescription)")
+            #endif
+        }
+    }
+}
+
+// MARK: - Filtering
+extension HomeView {
+    private var filteredLocations: [TopLocation] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return topLocations }
+        let lower = q.lowercased()
+        return topLocations.filter { loc in
+            loc.name.lowercased().contains(lower) || loc.code.lowercased().contains(lower)
+        }
+    }
+
+    private var trendPoints: [DailyPoint] {
+        if let code = selectedLocCode {
+            if let arr = weeklyByLoc[code] { return arr }
+            // se non presente, restituiamo serie a zero con stesse date
+            return weeklyAll.map { DailyPoint(date: $0.date, revenue: 0) }
+        } else {
+            return weeklyAll
+        }
+    }
+
+    private var displayedRevenue: Double {
+        if let code = selectedLocCode, let loc = topLocations.first(where: { $0.code == code }) {
+            return loc.revenue
+        }
+        return revenue
+    }
+
+    private var displayedOrders: Int {
+        if let code = selectedLocCode, let loc = topLocations.first(where: { $0.code == code }) {
+            return loc.orders
+        }
+        return orders
+    }
+
+    // MARK: - User Avatar
+    private var userAvatarURL: URL? {
+        #if canImport(Supabase)
+        if let s = metaString("avatar_url"), let url = URL(string: s) { return url }
+        if let s = metaString("picture"), let url = URL(string: s) { return url }
+        #endif
+        return nil
+    }
+    private var userInitials: String {
+        #if canImport(Supabase)
+        if let user = SupabaseManager.shared.client.auth.currentUser {
+            if let full = metaString("full_name"), let ini = initials(from: full) { return ini }
+            if let email = user.email, let namePart = email.split(separator: "@").first { return initials(from: String(namePart)) ?? "" }
+        }
+        #endif
+        return ""
+    }
+    #if canImport(Supabase)
+    private func metaString(_ key: String) -> String? {
+        guard let meta = SupabaseManager.shared.client.auth.currentUser?.userMetadata, let v = meta[key] else { return nil }
+        // Supabase AnyJSON may expose different numeric cases depending on version.
+        // We only special-case strings; everything else falls back to description.
+        if case let .string(s) = v { return s }
+        let desc = String(describing: v)
+        return desc == "null" ? nil : desc
+    }
+    #endif
+    private func initials(from string: String) -> String? {
+        let comps = string
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: CharacterSet.whitespaces)
+            .filter { !$0.isEmpty }
+        if comps.isEmpty { return nil }
+        let first = comps.first?.first
+        let last = comps.dropFirst().last?.first
+        let chars: [Character] = [first, last].compactMap { $0 }
+        if chars.isEmpty { return nil }
+        return String(chars).uppercased()
+    }
+
+    // MARK: - Persistence helpers
+    private static func key(for userId: UUID) -> String { "last_configuration_id_\(userId.uuidString)" }
+    private static func saveLastConfigurationId(_ id: String, for userId: UUID) {
+        UserDefaults.standard.set(id, forKey: key(for: userId))
+    }
+    private static func loadLastConfigurationId(for userId: UUID) -> String? {
+        UserDefaults.standard.string(forKey: key(for: userId))
+    }
+
+    // MARK: - Brand banner
+    private func brandBanner(for cfg: BiapiConfiguration) -> some View {
+        let orgKey = cfg.org_identifier.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let nameKey = cfg.configuration_name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var imageName: String?
+        var label: String
+        switch true {
+        case orgKey == "BKRI" || orgKey == "QSR" || nameKey.contains("BURGER") || nameKey.contains("BK"):
+            imageName = "banner_bk"
+            label = "Burger King"
+        case ["OTA","OTAKUS","O'OTACOS","OTACOS","OTK","OTAKO"].contains(orgKey) || nameKey.contains("OTACOS"):
+            imageName = "banner_otacos"
+            label = "O' Tacos"
+        default:
+            imageName = nil
+            label = orgKey
+        }
+        return Group {
+            if let imageName, UIImage(named: imageName) != nil {
+                Image(imageName)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(height: 18)
+                    .transition(.opacity)
+            } else {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.06), lineWidth: 1))
+            }
+        }
+    }
+}
+
+// MARK: - Trend Card
+private struct WeeklyTrendCard: View {
+    let points: [DailyPoint]
+    var body: some View {
+        Chart(points) { p in
+            BarMark(
+                x: .value("Giorno", label(for: p.date)),
+                y: .value("Revenue", p.revenue)
+            )
+            .foregroundStyle(LinearGradient(colors: [.blue.opacity(0.8), .purple.opacity(0.8)], startPoint: .top, endPoint: .bottom))
+            .annotation(position: .top, alignment: .center) {
+                if p.revenue > 0 {
+                    Text(formatEuroAbbrev(p.revenue))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading)
+        }
+        .chartXAxis {
+            AxisMarks(values: points.map { label(for: $0.date) }) { value in
+                AxisValueLabel(centered: true)
+            }
+        }
+    }
+    private func label(for date: Date) -> String {
+        let fmt = DateFormatter(); fmt.locale = Locale(identifier: "it_IT"); fmt.dateFormat = "dd MMM"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: date)
+    }
+
+    private func formatEuroAbbrev(_ value: Double) -> String {
+        let absVal = abs(value)
+        let sign = value < 0 ? "-" : ""
+        if absVal >= 1_000_000 {
+            let v = (absVal / 1_000_000).rounded(toPlaces: 1)
+            return "\(sign)€\(v)M"
+        } else if absVal >= 1_000 {
+            let v = (absVal / 1_000).rounded(toPlaces: 1)
+            return "\(sign)€\(v)k"
+        } else {
+            return value.formatted(.currency(code: "EUR").precision(.fractionLength(0)))
+        }
+    }
+}
+
+// MARK: - Avatar View
+private struct UserAvatarView: View {
+    let url: URL?
+    var initials: String = ""
+    var body: some View {
+        ZStack {
+            if let url {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image): image.resizable().scaledToFill()
+                    case .failure(_): fallbackInitials
+                    case .empty: ProgressView().scaleEffect(0.6)
+                    @unknown default: fallbackInitials
+                    }
+                }
+            } else {
+                fallbackInitials
+            }
+        }
+        .frame(width: 28, height: 28)
+        .clipShape(Circle())
+        .overlay(Circle().stroke(Color.primary.opacity(0.06), lineWidth: 1))
+    }
+    private var fallbackInitials: some View {
+        let bg = Color.gray.opacity(0.2)
+        return Text(initials)
+            .font(.caption2.weight(.bold))
+            .foregroundColor(.primary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(bg)
+    }
+}
+
+private extension Double {
+    func rounded(toPlaces places: Int) -> String {
+        let divisor = pow(10.0, Double(places))
+        let rounded = (self * divisor).rounded() / divisor
+        return String(format: "%.\(places)f", rounded)
+    }
+}
+
+// MARK: - Config & Data Flow
+extension HomeView {
+    private func ensureConfigurationAndLoad() async {
+        if userId == nil {
+            #if canImport(Supabase)
+            do {
+                let uid = try await ConfigurationService.shared.getCurrentUserId()
+                userId = uid
+            } catch {
+                // Fallback for simulator/dev flows without real auth
+                #if targetEnvironment(simulator)
+                // Use fixed dev user + configuration for simulator-only mock
+                userId = UUID(uuidString: "7abe917e-2716-46d8-aeae-98398097a70d")
+                // Use previous dev config as fallback to keep simulator UX working
+                let mockCfg = BiapiConfiguration(
+                    id: "9f79dccf-a6b2-4ce3-b4b4-74c7cc309f44",
+                    configuration_name: "Dev Config (Sim)",
+                    base_url: "-",
+                    org_identifier: "-",
+                    user_id: nil,
+                    is_active: nil
+                )
+                selectedConfiguration = mockCfg
+                await reloadData()
+                return
+                #else
+                loadError = error.localizedDescription
+                return
+                #endif
+            }
+            #else
+            loadError = "SDK Supabase non presente nel target"
+            return
+            #endif
+        }
+
+        if selectedConfiguration == nil {
+            do {
+                isLoadingConfigs = true
+                let configs = try await ConfigurationService.shared.fetchConfigurations(forUserId: userId!)
+                configurations = configs
+                isLoadingConfigs = false
+                if configs.isEmpty {
+                    loadError = "Nessuna configurazione disponibile per l'utente"
+                    return
+                } else if configs.count == 1 {
+                    selectedConfiguration = configs.first
+                } else {
+                    // Se esiste una scelta precedente, riusa automaticamente
+                    if let persisted = Self.loadLastConfigurationId(for: userId!), let match = configs.first(where: { $0.id == persisted }) {
+                        selectedConfiguration = match
+                    } else {
+                        // Present after state applied to avoid empty sheet initially
+                        DispatchQueue.main.async { showConfigPicker = true }
+                        return
+                    }
+                }
+            } catch {
+                isLoadingConfigs = false
+                loadError = error.localizedDescription
+                return
+            }
+        }
+
+        await reloadData()
+    }
+
+    private func presentConfigurationPicker() async {
+        guard let uid = userId else { return }
+        isLoadingConfigs = true
+        showConfigPicker = true
+        do {
+            let configs = try await ConfigurationService.shared.fetchConfigurations(forUserId: uid)
+            configurations = configs
+        } catch {
+            loadError = error.localizedDescription
+        }
+        // Fallback in simulatore: se non arrivano config, mostra almeno la dev config sim
+        #if targetEnvironment(simulator)
+        if configurations.isEmpty {
+            configurations = [
+                BiapiConfiguration(
+                    id: "9f79dccf-a6b2-4ce3-b4b4-74c7cc309f44",
+                    configuration_name: "Dev Config (Sim)",
+                    base_url: "-",
+                    org_identifier: "-",
+                    user_id: nil,
+                    is_active: nil
+                )
+            ]
+        }
+        #endif
+        isLoadingConfigs = false
+    }
+}
+
+// MARK: - Configuration Picker Sheet
+extension HomeView {
+    @ViewBuilder
+    fileprivate var configurationPicker: some View {
+        NavigationStack {
+            Group {
+                if isLoadingConfigs {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("Caricamento configurazioni…").font(.footnote).foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Section("Seleziona configurazione") {
+                            ForEach(configurations) { cfg in
+                                Button {
+                                    selectedConfiguration = cfg
+                                    showConfigPicker = false
+                                    if let uid = userId { Self.saveLastConfigurationId(cfg.id, for: uid) }
+                                    Task { await reloadData() }
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(cfg.configuration_name).font(.body.weight(.semibold))
+                                            HStack(spacing: 8) {
+                                                Text(cfg.org_identifier).font(.caption2).foregroundColor(.secondary).textCase(.uppercase).monospaced()
+                                                Text(cfg.base_url).font(.caption2).foregroundColor(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if cfg.id == selectedConfiguration?.id {
+                                            Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Configurazioni")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annulla") { showConfigPicker = false }
+                }
+            }
+        }
+    }
+}
