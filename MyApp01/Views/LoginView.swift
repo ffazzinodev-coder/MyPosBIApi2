@@ -11,6 +11,7 @@ struct LoginView: View {
     @State private var password = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var infoMessage: String?
     @State private var currentNonce: String? = nil
 
     var body: some View {
@@ -62,6 +63,18 @@ struct LoginView: View {
                         .cornerRadius(12)
                     }
                     .disabled(isLoading)
+
+                    HStack {
+                        Button("Crea account") {
+                            Task { await signUp() }
+                        }
+                        .disabled(isLoading)
+                        Spacer()
+                        Button("Password dimenticata?") {
+                            Task { await resetPassword() }
+                        }
+                        .disabled(isLoading)
+                    }
                 }
                 .padding(20)
                 .background(.thinMaterial)
@@ -140,11 +153,8 @@ struct LoginView: View {
                     }
                 }
 
-                if let errorMessage {
-                    Text(errorMessage)
-                        .foregroundColor(.red)
-                        .font(.footnote)
-                }
+                if let infoMessage { Text(infoMessage).foregroundColor(.green).font(.footnote) }
+                if let errorMessage { Text(errorMessage).foregroundColor(.red).font(.footnote) }
 
                 Spacer(minLength: 20)
             }
@@ -154,11 +164,45 @@ struct LoginView: View {
 
     private func signInWithEmail() async {
         errorMessage = nil
+        infoMessage = nil
         isLoading = true
         defer { isLoading = false }
         do {
             try await AuthService.shared.signInWithEmail(email: email, password: password)
             onAuthenticated(email)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func signUp() async {
+        errorMessage = nil
+        infoMessage = nil
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            try await AuthService.shared.signUp(email: email, password: password)
+            infoMessage = "Registrazione inviata. Controlla l'email per confermare."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func resetPassword() async {
+        errorMessage = nil
+        infoMessage = nil
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            // Usa redirect configurabile da Info.plist (SUPABASE_REDIRECT_URL), altrimenti fallback al Site URL del progetto
+            var redirectString = Bundle.main.object(forInfoDictionaryKey: "SUPABASE_REDIRECT_URL") as? String
+            // Ensure type=recovery param is present for deep link
+            if let s = redirectString, !s.contains("type=") {
+                if s.contains("?") { redirectString = s + "&type=recovery" } else { redirectString = s + "?type=recovery" }
+            }
+            let redirect = redirectString.flatMap { URL(string: $0) }
+            try await AuthService.shared.resetPassword(email: email, redirectTo: redirect)
+            infoMessage = "Email per reset inviata se l'account esiste."
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -2,8 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>myapp01</string>
+			</array>
+		</dict>
+	</array>
 	<key>SUPABASE_ANON_KEY</key>
 	<string>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlpb2VsZXlqdXJxeHZpdnlycnBtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTU1MjE3MDksImV4cCI6MjA3MTA5NzcwOX0.t6l5cJYV8gOvZzgPJcWFa7IcInUjSXxlGjLOQnd0YVk</string>
+	<key>SUPABASE_REDIRECT_URL</key>
+	<string>myapp01://auth-callback?type=recovery</string>
 	<key>SUPABASE_URL</key>
 	<string>https://yioeleyjurqxvivyrrpm.supabase.co</string>
 </dict>

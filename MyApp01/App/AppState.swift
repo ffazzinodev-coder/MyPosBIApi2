@@ -11,6 +11,9 @@ final class AppState: ObservableObject {
     @Published var route: Route = .welcome
     @Published var isAuthenticated: Bool = false
     @Published var userEmail: String? = nil
+    // Password recovery flow
+    @Published var recoveryCode: String? = nil
+    @Published var showRecoverySheet: Bool = false
 
     func signOut() {
         isAuthenticated = false
@@ -18,4 +21,3 @@ final class AppState: ObservableObject {
         route = .login
     }
 }
-

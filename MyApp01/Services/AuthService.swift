@@ -12,12 +12,22 @@ enum AuthError: Error, LocalizedError {
     case invalidCredentials
     case cancelled
     case unknown
+    case emailRequired
+    case weakPassword
+    case emailAlreadyRegistered
+    case userNotFound
+    case invalidEmail
 
     var errorDescription: String? {
         switch self {
         case .invalidCredentials: return "Credenziali non valide"
         case .cancelled: return "Operazione annullata"
         case .unknown: return "Errore sconosciuto"
+        case .emailRequired: return "Inserisci un'email valida"
+        case .weakPassword: return "La password è troppo debole"
+        case .emailAlreadyRegistered: return "Email già registrata"
+        case .userNotFound: return "Utente non trovato"
+        case .invalidEmail: return "Formato email non valido"
         }
     }
 }
@@ -25,10 +35,67 @@ enum AuthError: Error, LocalizedError {
 final class AuthService: NSObject {
     static let shared = AuthService()
 
-    // Placeholder email auth (replace with Supabase or your backend)
+    // Email/password auth via Supabase
     func signInWithEmail(email: String, password: String) async throws {
-        try await Task.sleep(nanoseconds: 600_000_000)
-        guard !email.isEmpty, !password.isEmpty else { throw AuthError.invalidCredentials }
+        guard !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !password.isEmpty else { throw AuthError.invalidCredentials }
+        #if canImport(Supabase)
+        do {
+            let client = SupabaseManager.shared.client
+            _ = try await client.auth.signIn(email: email, password: password)
+            // Optionally wait a tick for currentUser to populate
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        } catch {
+            throw mapAuthError(error)
+        }
+        #else
+        throw AuthError.unknown
+        #endif
+    }
+
+    // Email/password sign-up (registration)
+    func signUp(email: String, password: String) async throws {
+        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mail.isEmpty else { throw AuthError.emailRequired }
+        guard password.count >= 6 else { throw AuthError.weakPassword }
+        #if canImport(Supabase)
+        do {
+            let client = SupabaseManager.shared.client
+            _ = try await client.auth.signUp(email: mail, password: password)
+        } catch {
+            throw mapAuthError(error)
+        }
+        #else
+        throw AuthError.unknown
+        #endif
+    }
+
+    // Request password reset email
+    func resetPassword(email: String, redirectTo: URL? = nil) async throws {
+        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mail.isEmpty else { throw AuthError.emailRequired }
+        #if canImport(Supabase)
+        do {
+            let client = SupabaseManager.shared.client
+            try await client.auth.resetPasswordForEmail(mail, redirectTo: redirectTo)
+        } catch {
+            throw mapAuthError(error)
+        }
+        #else
+        throw AuthError.unknown
+        #endif
+    }
+
+    // Map common GoTrue/Supabase errors to user-friendly ones
+    private func mapAuthError(_ error: Error) -> Error {
+        let ns = error as NSError
+        let msg = ns.localizedDescription.lowercased()
+        if msg.contains("invalid login") || msg.contains("invalid credentials") { return AuthError.invalidCredentials }
+        if msg.contains("invalid email") { return AuthError.invalidEmail }
+        if msg.contains("user not found") { return AuthError.userNotFound }
+        if msg.contains("email already registered") || msg.contains("user already registered") { return AuthError.emailAlreadyRegistered }
+        if msg.contains("password should be at least") || msg.contains("weak password") { return AuthError.weakPassword }
+        return error
     }
 
     #if canImport(Supabase)
@@ -64,6 +131,16 @@ final class AuthService: NSObject {
         }
     }
     #endif
+
+    // MARK: - Password reset helpers (Supabase Swift 2.31.2)
+    func updatePassword(_ newPassword: String) async throws {
+        #if canImport(Supabase)
+        // Supabase Swift 2.31.x exposes `update(user:)` with `UserAttributes`
+        try await SupabaseManager.shared.client.auth.update(user: .init(password: newPassword))
+        #else
+        throw AuthError.unknown
+        #endif
+    }
 }
 
 // MARK: - Sign in with Apple helpers (Result passed back to SwiftUI)

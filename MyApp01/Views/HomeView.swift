@@ -17,12 +17,23 @@ struct HomeView: View {
     @State private var searchText: String = ""
     @State private var weeklyAll: [DailyPoint] = []
     @State private var weeklyByLoc: [String: [DailyPoint]] = [:]
+    @State private var locationCount: Int = 0            // total locations for day
+    @State private var locationNonZeroCount: Int = 0     // locations with orders > 0
     @State private var selectedLocCode: String? = nil
     @State private var userId: UUID? = nil
     @State private var configurations: [BiapiConfiguration] = []
     @State private var selectedConfiguration: BiapiConfiguration? = nil
     @State private var showConfigPicker: Bool = false
     @State private var isLoadingConfigs: Bool = false
+    @State private var noConfigs: Bool = false
+    @State private var isRefreshing: Bool = false
+    @State private var isPreloading: Bool = false
+    @State private var refreshDone: Int = 0
+    @State private var refreshTotal: Int = 0
+    // Transient in-memory live data during refresh (not persisted on device)
+    @State private var liveByLoc: [String:(name: String, revenue: Double, orders: Int)] = [:]
+    // Track current reload task to avoid overlapping updates
+    @State private var reloadTask: Task<Void, Never>? = nil
 
     var body: some View {
         NavigationStack {
@@ -40,7 +51,7 @@ struct HomeView: View {
                             // Main content
                             HStack(spacing: 10) {
                                 Image(systemName: "gearshape.fill").foregroundColor(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     Text(config.configuration_name)
                                         .font(.subheadline.weight(.semibold))
                                     Text(config.org_identifier)
@@ -48,28 +59,79 @@ struct HomeView: View {
                                         .foregroundColor(.secondary)
                                         .textCase(.uppercase)
                                         .monospaced()
+                                    if isRefreshing {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            if isPreloading || refreshDone == 0 {
+                                                HStack(spacing: 8) {
+                                                    ProgressView().scaleEffect(0.8)
+                                                    if refreshTotal > 0 {
+                                                        Text("Preparazione (0/\(refreshTotal))…")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                    } else {
+                                                        Text("Preparazione…")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                    }
+                                                }
+                                            } else {
+                                                ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
+                                                    .progressViewStyle(.linear)
+                                                    .tint(.accentColor)
+                                                Text("Aggiornamento: \(refreshDone)/\(refreshTotal) • Rimasti: \(max(refreshTotal - refreshDone, 0))")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        .transition(.opacity)
+                                    }
                                 }
                                 Spacer()
                                 Button("Cambia") {
                                     Task { await presentConfigurationPicker() }
                                 }
                                 .font(.caption.weight(.semibold))
+                                .disabled(isRefreshing)
                             }
                             .padding(12)
                         }
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.secondary.opacity(0.08)))
                     } else {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Caricamento configurazioni…")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                        if isLoadingConfigs {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("Caricamento configurazioni…")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.top, 8)
+                        } else if noConfigs {
+                            HStack(spacing: 10) {
+                                Image(systemName: "gearshape")
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Nessuna configurazione disponibile")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("Aggiungi o assegnane una dal backend, poi aggiorna.")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button("Riprova") { Task { await ensureConfigurationAndLoad() } }
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.secondary.opacity(0.08)))
                         }
-                        .padding(.top, 8)
                     }
 
                     DateControlsView(date: $selectedDate)
-                    KPIGrid(revenue: displayedRevenue, orders: displayedOrders, averageCheck: displayedOrders > 0 ? displayedRevenue / Double(displayedOrders) : 0)
+                    KPIGrid(
+                        revenue: displayedRevenue,
+                        orders: displayedOrders,
+                        averageCheck: displayedOrders > 0 ? displayedRevenue / Double(displayedOrders) : 0,
+                        locationCount: locationCount,
+                        locationNonZeroCount: locationNonZeroCount
+                    )
 
                     if !filteredLocations.isEmpty {
                         SectionHeader(title: "Top Location")
@@ -141,7 +203,15 @@ struct HomeView: View {
                 }
                 .padding()
             }
-            .refreshable { await ensureConfigurationAndLoad() }
+            .refreshable {
+                // Avoid overlapping loads that SwiftUI may cancel
+                if !isLoading && !isRefreshing {
+                    reloadTask?.cancel()
+                    reloadTask = Task { await reloadData() }
+                    // Await the task to keep pull-to-refresh spinner consistent
+                    await reloadTask?.value
+                }
+            }
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -154,9 +224,21 @@ struct HomeView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        Task { await manualRefresh() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise.circle")
+                    }
+                    .disabled(isLoading || isRefreshing)
+                }
             }
             .task { await ensureConfigurationAndLoad() }
-            .onChange(of: selectedDate) { _, _ in Task { await reloadData() } }
+            .onChange(of: selectedDate) { _, _ in
+                // Cancel any in-flight reload to prevent race conditions
+                reloadTask?.cancel()
+                reloadTask = Task { await reloadData() }
+            }
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Cerca location o codice")
             .sheet(isPresented: $showConfigPicker) { configurationPicker }
         }
@@ -278,6 +360,8 @@ private struct KPIGrid: View {
     let revenue: Double
     let orders: Int
     let averageCheck: Double
+    let locationCount: Int
+    let locationNonZeroCount: Int
 
     var body: some View {
         // Adaptive per migliore leggibilità e allineamento su vari dispositivi
@@ -286,7 +370,7 @@ private struct KPIGrid: View {
             KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green)
             KPI(title: "Ordini", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
             KPI(title: "Scontrino medio", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
-            KPI(title: "Work in progress", value: "—", icon: "testtube.2", color: .orange)
+            KPI(title: "Locations", value: locationNonZeroCount.formatted(.number.grouping(.automatic)), icon: "testtube.2", color: .orange)
         }
     }
 }
@@ -367,6 +451,7 @@ struct HomeView_Previews: PreviewProvider {
 }
 
 // MARK: - Data Loading
+@MainActor
 extension HomeView {
     private func reloadData() async {
         #if DEBUG
@@ -381,23 +466,36 @@ extension HomeView {
                 return
             }
             let configId = config.id
-            async let salesTask = DataService.shared.fetchSales(businessDate: selectedDate, userId: uid.uuidString, configurationId: configId)
-            async let weeklyTask = DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: configId)
-            let data = try await salesTask
-            let series = try await weeklyTask
+            // Load sequentially to minimize cancellation races in refreshable
+            let data = try await DataService.shared.fetchSales(businessDate: selectedDate, userId: uid.uuidString, configurationId: configId)
+            let series = try await DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: configId)
             revenue = data.revenue
             orders = data.orders
             topLocations = data.topLocations
+            locationCount = data.topLocations.count
+            locationNonZeroCount = data.topLocations.filter { $0.orders > 0 }.count
             weeklyAll = series.all
             weeklyByLoc = series.byLocation
             #if DEBUG
             print("[Home] KPI revenue=\(revenue) orders=\(orders) avg=\(orders > 0 ? revenue/Double(orders) : 0)")
             #endif
         } catch {
+            // Treat various cancellation forms without clearing UI
+            let nsErr = error as NSError
+            let isURLCancelled = (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            let msg = error.localizedDescription.lowercased()
+            if error is CancellationError || isURLCancelled || msg.contains("cancelled") || msg.contains("canceled") {
+                #if DEBUG
+                print("[Home] Reload cancelled (tolerated) — keeping existing data")
+                #endif
+                return
+            }
             // Se non troviamo dati o c'è un errore, azzeriamo i valori
             revenue = 0
             orders = 0
             topLocations = []
+            locationCount = 0
+            locationNonZeroCount = 0
             weeklyAll = []
             weeklyByLoc = [:]
             loadError = error.localizedDescription
@@ -617,7 +715,49 @@ private extension Double {
 }
 
 // MARK: - Config & Data Flow
+@MainActor
 extension HomeView {
+    // MARK: - Manual Refresh (GuestChecks v4 -> Supabase -> reload)
+    private func manualRefresh() async {
+        guard let uid = userId, let config = selectedConfiguration else { return }
+        isRefreshing = true
+        isPreloading = true
+        refreshDone = 0
+        refreshTotal = 0
+        liveByLoc = [:]
+        loadError = nil
+        defer { isRefreshing = false; isPreloading = false }
+        do {
+            try await RefreshService.shared.refresh(
+                date: selectedDate,
+                userId: uid,
+                configurationId: config.id
+            ) { done, total, progress in
+                // Update progress bar
+                refreshDone = done
+                refreshTotal = total
+                if done > 0 || progress != nil { isPreloading = false }
+                // If we received a location KPI snapshot, update in-memory aggregates for immediate UI
+                if let p = progress {
+                    liveByLoc[p.locRef] = (name: p.name, revenue: p.sales, orders: p.tickets)
+                    // Update visible KPIs from live data
+                    let totals = liveByLoc.values.reduce((rev: 0.0, ord: 0)) { acc, v in (acc.rev + v.revenue, acc.ord + v.orders) }
+                    revenue = totals.rev
+                    orders = totals.ord
+                    locationCount = liveByLoc.count
+                    locationNonZeroCount = liveByLoc.values.filter { $0.orders > 0 }.count
+                    topLocations = liveByLoc.map { (code, v) in TopLocation(code: code, name: v.name, revenue: v.revenue, orders: v.orders) }
+                        .sorted(by: { $0.revenue > $1.revenue })
+                }
+            }
+            await reloadData()
+        } catch {
+            loadError = error.localizedDescription
+        }
+        // Clear transient memory to avoid lingering local cache
+        liveByLoc.removeAll(keepingCapacity: false)
+    }
+
     private func ensureConfigurationAndLoad() async {
         if userId == nil {
             #if canImport(Supabase)
@@ -659,11 +799,13 @@ extension HomeView {
                 configurations = configs
                 isLoadingConfigs = false
                 if configs.isEmpty {
-                    loadError = "Nessuna configurazione disponibile per l'utente"
+                    noConfigs = true
                     return
                 } else if configs.count == 1 {
+                    noConfigs = false
                     selectedConfiguration = configs.first
                 } else {
+                    noConfigs = false
                     // Se esiste una scelta precedente, riusa automaticamente
                     if let persisted = Self.loadLastConfigurationId(for: userId!), let match = configs.first(where: { $0.id == persisted }) {
                         selectedConfiguration = match
@@ -690,6 +832,7 @@ extension HomeView {
         do {
             let configs = try await ConfigurationService.shared.fetchConfigurations(forUserId: uid)
             configurations = configs
+            noConfigs = configs.isEmpty
         } catch {
             loadError = error.localizedDescription
         }
@@ -706,6 +849,7 @@ extension HomeView {
                     is_active: nil
                 )
             ]
+            noConfigs = false
         }
         #endif
         isLoadingConfigs = false
