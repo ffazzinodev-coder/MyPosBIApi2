@@ -144,7 +144,7 @@ struct HomeView: View {
                             }
                             .padding(.top, 8)
                         }
-                        let rowHeight: CGFloat = 56
+                        let rowHeight: CGFloat = 50
                         let visibleRows = min(filteredLocations.count, 3)
                         ScrollView(.vertical, showsIndicators: true) {
                             LazyVStack(spacing: 0) {
@@ -164,7 +164,7 @@ struct HomeView: View {
                                             .font(.callout.weight(.semibold))
                                             .monospacedDigit()
                                     }
-                                    .padding(.vertical, 10)
+                                    .padding(.vertical, 6)
                                     .padding(.horizontal, 6)
                                     .contentShape(Rectangle())
                                     .background(
@@ -175,13 +175,13 @@ struct HomeView: View {
                                         if selectedLocCode == loc.code { selectedLocCode = nil } else { selectedLocCode = loc.code }
                                     }
                                     if index < filteredLocations.count - 1 {
-                                        Divider().padding(.leading, 28)
+                                        Divider().padding(.leading, 26)
                                     }
                                 }
                             }
                         }
                         .frame(height: CGFloat(visibleRows) * rowHeight)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 2)
                     }
 
                     HStack {
@@ -646,77 +646,94 @@ private struct WeeklyTrendCard: View {
     var body: some View {
         // Ensure stable order and stable domain to avoid squashed curves
         let sorted = points.sorted { $0.date < $1.date }
+        let items = Array(sorted.enumerated()) // (index, DailyPoint)
         let minPoint = sorted.min(by: { $0.revenue < $1.revenue })
         let maxPoint = sorted.max(by: { $0.revenue < $1.revenue })
         let maxVal = max(sorted.map { $0.revenue }.max() ?? 0, 1)
         let yTop = maxVal * 1.18
         Chart {
-            ForEach(sorted) { p in
-                AreaMark(
-                    x: .value("Giorno", p.date),
-                    y: .value("Revenue", p.revenue)
-                )
-                .interpolationMethod(.monotone)
-                .foregroundStyle(LinearGradient(colors: [Color.accentColor.opacity(0.22), Color.accentColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
-            }
-            ForEach(sorted) { p in
+            ForEach(items, id: \.offset) { i, p in
                 LineMark(
-                    x: .value("Giorno", p.date),
+                    x: .value("Giorno", i),
                     y: .value("Revenue", p.revenue)
                 )
                 .interpolationMethod(.monotone)
                 .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                 .foregroundStyle(Color.accentColor)
             }
-            ForEach(sorted) { p in
+            ForEach(items, id: \.offset) { i, p in
                 PointMark(
-                    x: .value("Giorno", p.date),
+                    x: .value("Giorno", i),
                     y: .value("Revenue", p.revenue)
                 )
                 .symbolSize(16)
                 .foregroundStyle(Color.accentColor.opacity(0.6))
             }
             if let minPoint {
-                PointMark(x: .value("Giorno", minPoint.date), y: .value("Revenue", minPoint.revenue))
+                if let idx = sorted.firstIndex(where: { $0.date == minPoint.date }) {
+                PointMark(x: .value("Giorno", idx), y: .value("Revenue", minPoint.revenue))
                     .symbol(.circle)
                     .symbolSize(60)
                     .foregroundStyle(Color.red)
                     .annotation(position: .bottom, alignment: .center) {
                         Text(formatEuroAbbrev(minPoint.revenue)).font(.caption2).foregroundColor(.red)
                     }
+                }
             }
             if let maxPoint {
-                PointMark(x: .value("Giorno", maxPoint.date), y: .value("Revenue", maxPoint.revenue))
+                if let idx = sorted.firstIndex(where: { $0.date == maxPoint.date }) {
+                PointMark(x: .value("Giorno", idx), y: .value("Revenue", maxPoint.revenue))
                     .symbol(.circle)
                     .symbolSize(60)
                     .foregroundStyle(Color.green)
                     .annotation(position: .top, alignment: .center) {
                         Text(formatEuroAbbrev(maxPoint.revenue)).font(.caption2).foregroundColor(.green)
                     }
+                }
             }
             // Selection indicator (snap to nearest point; no domain shift)
-            if let selectedDate, let sel = sorted.min(by: { abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate)) }) {
-                PointMark(x: .value("Giorno", sel.date), y: .value("Revenue", sel.revenue))
+            if let selectedDate, let sel = sorted.min(by: { abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate)) }), let selIdx = sorted.firstIndex(where: { $0.date == sel.date }) {
+                PointMark(x: .value("Giorno", selIdx), y: .value("Revenue", sel.revenue))
                     .symbol(.circle)
                     .symbolSize(80)
                     .foregroundStyle(Color.accentColor)
                     .annotation(position: .top, alignment: .center) {
-                        Text(formatEuroExact(sel.revenue)).font(.caption2.weight(.semibold))
+                        let day = shortWeekdayEN(sel.date)
+                        let val = formatEuroK1(sel.revenue)
+                        VStack(spacing: 2) {
+                            Text(day)
+                            Text(val)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(UIColor.systemBackground))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.06), radius: 3, x: 0, y: 1)
                     }
             }
         }
-        .chartXScale(domain: (sorted.first?.date ?? Date()) ... (sorted.last?.date ?? Date()))
+        .chartXScale(domain: (-0.5) ... (Double(max(items.count - 1, 0)) + 0.5))
         .chartYScale(domain: 0...yTop)
         .chartXAxis {
-            AxisMarks(values: sorted.map { $0.date }) { value in
-                AxisValueLabel() {
-                    if let d = value.as(Date.self) { Text(shortWeekday(d)) }
-                }.font(.caption2)
+            AxisMarks(values: items.map { $0.offset }) { value in
+                AxisGridLine().foregroundStyle(Color.clear)
+                AxisTick()
+                AxisValueLabel(centered: true) {
+                    if let idx = value.as(Int.self), idx >= 0, idx < sorted.count {
+                        Text(shortWeekdayEN(sorted[idx].date))
+                    }
+                }
+                .font(.caption2)
             }
         }
-        .chartYAxis {
-            AxisMarks(position: .leading) { AxisGridLine(); AxisValueLabel().font(.caption2) }
-        }
+        .chartYAxis(.hidden)
         .chartOverlay { proxy in
             GeometryReader { geo in
                 Rectangle().fill(Color.clear).contentShape(Rectangle())
@@ -724,8 +741,9 @@ private struct WeeklyTrendCard: View {
                         .onChanged { value in
                             let frame = geo[proxy.plotAreaFrame]
                             let xInPlot = value.location.x - frame.origin.x
-                            if let d: Date = proxy.value(atX: xInPlot) {
-                                selectedDate = d
+                            if let xVal: Double = proxy.value(atX: xInPlot) {
+                                let idx = Int((xVal).rounded())
+                                if idx >= 0 && idx < sorted.count { selectedDate = sorted[idx].date }
                             }
                         }
                         .onEnded { _ in
@@ -745,6 +763,10 @@ private struct WeeklyTrendCard: View {
         let fmt = DateFormatter(); fmt.locale = Locale(identifier: "it_IT"); fmt.dateFormat = "E"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
         return fmt.string(from: date)
     }
+    private func shortWeekdayEN(_ date: Date) -> String {
+        let fmt = DateFormatter(); fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "E"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: date).lowercased()
+    }
 
     private func formatEuroAbbrev(_ value: Double) -> String {
         let absVal = abs(value)
@@ -758,6 +780,11 @@ private struct WeeklyTrendCard: View {
         } else {
             return value.formatted(.currency(code: "EUR").precision(.fractionLength(0)))
         }
+    }
+
+    private func formatEuroK1(_ value: Double) -> String {
+        let k = (value / 1_000)
+        return "€" + k.rounded(toPlaces: 1) + "k"
     }
 
     private func formatEuroExact(_ value: Double) -> String {
