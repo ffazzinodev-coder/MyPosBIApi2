@@ -24,19 +24,17 @@ struct ReceiptDetailView: View {
             } else if lines.isEmpty {
                 Text("Nessun dettaglio scontrino").foregroundColor(.secondary)
             } else {
-                // Horizontal + vertical scrolling, no wrapping, compact line height
+                // Single Text block with explicit newlines. Fixed horizontal size so it never wraps,
+                // enabling horizontal scrolling to reveal long lines.
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { _, s in
-                            Text(s)
-                                .font(.system(size: fontSize, weight: .regular, design: .monospaced))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(.vertical, 12)
-                    .padding(.horizontal, 16)
+                    Text(lines.joined(separator: "\n"))
+                        .font(.system(size: fontSize, weight: .regular, design: .monospaced))
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 16)
                 }
             }
         }
