@@ -7,15 +7,25 @@
 		<dict>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>com.googleusercontent.apps.446943643833-33poa4tp33nj966vms5864qqdra1drr1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
 				<string>myapp01</string>
 			</array>
 		</dict>
 	</array>
+	<key>GIDClientID</key>
+	<string>446943643833-33poa4tp33nj966vms5864qqdra1drr1.apps.googleusercontent.com</string>
 	<key>SUPABASE_ANON_KEY</key>
 	<string>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlpb2VsZXlqdXJxeHZpdnlycnBtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTU1MjE3MDksImV4cCI6MjA3MTA5NzcwOX0.t6l5cJYV8gOvZzgPJcWFa7IcInUjSXxlGjLOQnd0YVk</string>
 	<key>SUPABASE_REDIRECT_URL</key>
 	<string>myapp01://auth-callback?type=recovery</string>
 	<key>SUPABASE_URL</key>
 	<string>https://yioeleyjurqxvivyrrpm.supabase.co</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 </dict>
 </plist>

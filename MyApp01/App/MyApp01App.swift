@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(GoogleSignIn)
+import GoogleSignIn
+#endif
 
 @main
 struct MyApp01App: App {
@@ -8,7 +11,24 @@ struct MyApp01App: App {
         WindowGroup {
             RootView()
                 .environmentObject(appState)
+                .task {
+                    #if DEBUG
+                    AuthService.shared.debugCheckGoogleConfiguration()
+                    #endif
+                    // Configure Google Sign-In from Info.plist if available
+                    #if canImport(GoogleSignIn)
+                    if let clientID = Bundle.main.object(forInfoDictionaryKey: "GIDClientID") as? String, !clientID.isEmpty {
+                        GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: clientID)
+                    }
+                    #endif
+                }
                 .onOpenURL { url in
+                    // Let GoogleSignIn process its callback first
+                    #if canImport(GoogleSignIn)
+                    if GIDSignIn.sharedInstance.handle(url) {
+                        return
+                    }
+                    #endif
                     handleDeepLink(url)
                 }
         }

@@ -15,12 +15,12 @@ struct WelcomeView: View {
 
             VStack(spacing: 24) {
                 VStack(spacing: 12) {
-                    Text("MyApp01")
+                    Text("MyPos BIAPI")
                         .font(.system(size: 48, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                         .shadow(radius: 8)
 
-                    Text("Business insights, semplice e veloce")
+                    Text("Business insights made simple and fast")
                         .font(.title3.weight(.medium))
                         .foregroundColor(.white.opacity(0.9))
                 }
@@ -28,14 +28,14 @@ struct WelcomeView: View {
                 HStack(spacing: 16) {
                     FeaturePill(icon: "chart.bar.fill", text: "KPI")
                     FeaturePill(icon: "bolt.fill", text: "Realtime")
-                    FeaturePill(icon: "lock.fill", text: "Sicuro")
+                    FeaturePill(icon: "lock.fill", text: "Safe")
                 }
 
                 Spacer()
 
                 if showButton {
                     Button(action: onContinue) {
-                        Text("Inizia")
+                        Text("Start")
                             .font(.headline)
                             .foregroundColor(.white)
                             .padding(.horizontal, 32)

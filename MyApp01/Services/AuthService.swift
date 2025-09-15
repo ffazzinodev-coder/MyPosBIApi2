@@ -7,6 +7,9 @@ import CryptoKit
 #if canImport(Supabase)
 import Supabase
 #endif
+#if canImport(GoogleSignIn)
+import GoogleSignIn
+#endif
 
 enum AuthError: Error, LocalizedError {
     case invalidCredentials
@@ -139,6 +142,55 @@ final class AuthService: NSObject {
         try await SupabaseManager.shared.client.auth.update(user: .init(password: newPassword))
         #else
         throw AuthError.unknown
+        #endif
+    }
+
+    // MARK: - Google Sign In -> Supabase
+    func signInWithGoogle() async throws -> String? {
+        #if canImport(GoogleSignIn)
+        // Find a presenter
+        guard let windowScene = await UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let presenter = await windowScene.windows.first?.rootViewController else {
+            throw AuthError.unknown
+        }
+        // Start Google flow
+        let result = try await GIDSignIn.sharedInstance.signIn(withPresenting: presenter)
+        guard let idToken = result.user.idToken?.tokenString else { throw AuthError.unknown }
+        let accessToken = result.user.accessToken.tokenString
+        // Exchange with Supabase
+        #if canImport(Supabase)
+        let creds = OpenIDConnectCredentials(provider: .google, idToken: idToken, accessToken: accessToken)
+        _ = try await SupabaseManager.shared.client.auth.signInWithIdToken(credentials: creds)
+        #endif
+        return result.user.profile?.email
+        #else
+        throw AuthError.unknown
+        #endif
+    }
+    // MARK: - Debug checks
+    func debugCheckGoogleConfiguration() {
+        #if canImport(GoogleSignIn)
+        let bundle = Bundle.main
+        let gid = bundle.object(forInfoDictionaryKey: "GIDClientID") as? String
+        let urlTypes = (bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]) ?? []
+        let schemes: [String] = urlTypes.flatMap { ($0["CFBundleURLSchemes"] as? [String]) ?? [] }
+
+        // If app is already configured via Info.plist, consider it OK and exit quietly.
+        if let gid, !gid.isEmpty, schemes.contains(where: { $0.hasPrefix("com.googleusercontent.apps.") }) {
+            print("✅ [GOOGLE] Config OK (GIDClientID present, URL scheme registered)")
+            return
+        }
+
+        // Fallback: search for client_…plist in bundle to help diagnose
+        let allPlists = bundle.paths(forResourcesOfType: "plist", inDirectory: nil)
+        let googlePlists = allPlists.filter { $0.hasSuffix(".apps.googleusercontent.com.plist") }
+        if googlePlists.isEmpty {
+            print("⚠️ [GOOGLE] Google plist not found in app bundle. Ensure it's added to target → Copy Bundle Resources, or set GIDClientID + URL scheme in Info.plist.")
+        } else {
+            print("🔎 [GOOGLE] Found Google plist(s): \(googlePlists.map { URL(fileURLWithPath: $0).lastPathComponent })")
+        }
+        #else
+        print("⚠️ [GOOGLE] GoogleSignIn SDK not found in target — cannot run config checks")
         #endif
     }
 }

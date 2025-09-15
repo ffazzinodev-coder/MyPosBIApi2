@@ -34,6 +34,8 @@ struct HomeView: View {
     @State private var liveByLoc: [String:(name: String, revenue: Double, orders: Int)] = [:]
     // Track current reload task to avoid overlapping updates
     @State private var reloadTask: Task<Void, Never>? = nil
+    // Navigation
+    private enum Route: Hashable { case locations }
 
     var body: some View {
         NavigationStack {
@@ -134,7 +136,14 @@ struct HomeView: View {
                     )
 
                     if !filteredLocations.isEmpty {
-                        SectionHeader(title: "Top Location")
+                        NavigationLink(value: Route.locations) {
+                            HStack {
+                                Text("Top Location").font(.headline)
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundColor(.secondary)
+                            }
+                            .padding(.top, 8)
+                        }
                         let rowHeight: CGFloat = 56
                         let visibleRows = min(filteredLocations.count, 3)
                         ScrollView(.vertical, showsIndicators: true) {
@@ -191,12 +200,6 @@ struct HomeView: View {
                     WeeklyTrendCard(points: trendPoints)
                         .frame(height: 180)
                         .padding()
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(.thinMaterial))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-                        )
                         .onTapGesture { if selectedLocCode != nil { selectedLocCode = nil } }
                     if isLoading { ProgressView().padding(.top, 4) }
                     if let loadError { Text(loadError).foregroundColor(.red).font(.footnote) }
@@ -214,6 +217,16 @@ struct HomeView: View {
             }
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .locations:
+                    if let config = selectedConfiguration {
+                        LocationsView(configurationId: config.id, date: selectedDate, initialLocations: topLocations)
+                    } else {
+                        Text("Seleziona una configurazione")
+                    }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     HStack(spacing: 8) {

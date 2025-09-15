@@ -1,31 +1,7 @@
 {
   "images" : [
     {
-      "filename" : "pos.api.png",
-      "idiom" : "universal",
-      "platform" : "ios",
-      "size" : "1024x1024"
-    },
-    {
-      "appearances" : [
-        {
-          "appearance" : "luminosity",
-          "value" : "dark"
-        }
-      ],
-      "filename" : "pos.api 1.png",
-      "idiom" : "universal",
-      "platform" : "ios",
-      "size" : "1024x1024"
-    },
-    {
-      "appearances" : [
-        {
-          "appearance" : "luminosity",
-          "value" : "tinted"
-        }
-      ],
-      "filename" : "pos.api 2.png",
+      "filename" : "pos.api_black.png",
       "idiom" : "universal",
       "platform" : "ios",
       "size" : "1024x1024"

@@ -14,6 +14,15 @@ final class RefreshService {
 
   #if canImport(Supabase)
   private var client: SupabaseClient { SupabaseManager.shared.client }
+  private lazy var urlSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 120
+    cfg.timeoutIntervalForResource = 300
+    cfg.waitsForConnectivity = true
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    cfg.httpMaximumConnectionsPerHost = 8
+    return URLSession(configuration: cfg)
+  }()
 
   struct FullConfiguration: Decodable {
     let id: UUID
@@ -24,6 +33,7 @@ final class RefreshService {
     let org_identifier: String
     let batch_size: Int?
     let default_loc_ref: String?
+    let loc_ref_blacklist: [String]?
   }
 
   struct TokenRow: Decodable {
@@ -35,7 +45,16 @@ final class RefreshService {
     let user_id: String?
   }
 
-  struct GuestCheck: Decodable { let guestCheckId: Int; let chkTtl: Double; let cancelFlag: Bool }
+  struct GuestCheck: Decodable {
+    let guestCheckId: Int
+    let chkNum: Int?
+    let chkTtl: Double
+    let clsdFlag: Bool?
+    let clsdLcl: String?
+    let opnLcl: String?
+    let otNum: Int?
+    let cancelFlag: Bool
+  }
 
   // MARK: Public API
   struct LocationProgress { let locRef: String; let name: String; let sales: Double; let tickets: Int }
@@ -50,60 +69,110 @@ final class RefreshService {
 
     let locRefs = try await fetchLocationRefs(configuration: cfg, token: token)
     await MainActor.run { progress?(0, locRefs.count, nil) } // inform UI about total locations
-    // Preload cache (curUTC + guest_checks) in a single pass (chunked)
-    let (curUTCMap, existingAllMap) = try await self.loadExistingCacheForLocs(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
+    // Preload only curUTC (single pass, chunked)
+    let curUTCMap = try await self.loadCurUTCMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
     var aggregate: [String: (sales: Double, tickets: Int, name: String)] = [:]
     var completed = 0
 
-    // Concurrency control: process in chunks to avoid resource spikes
-    let batch = max(1, cfg.batch_size ?? 16)
-    var allUpserts: [CacheInsert] = []
-    for i in stride(from: 0, to: locRefs.count, by: batch) {
-      let bucket = Array(locRefs[i..<min(i + batch, locRefs.count)])
-      try await withThrowingTaskGroup(of: (String, [GuestCheck], String, String).self) { group in
-        for lr in bucket {
+    // Legacy/Oracle mode: TaskGroup over all locations (no batches)
+    var oracleResults: [(locRef: String, checks: [GuestCheck], curUTC: String, name: String)] = []
+    var results: [(String, Result<(checks: [GuestCheck], curUTC: String, name: String), Error>)] = []
+    
+    await withTaskGroup(of: (String, Result<(checks: [GuestCheck], curUTC: String, name: String), Error>).self) { group in
+      for lr in locRefs {
           group.addTask { [cfg, token, curUTCMap] in
             let changedSinceUTC = curUTCMap[lr]
-            let (checks, curUTC) = try await self.fetchGuestChecks(configuration: cfg, token: token, locRef: lr, date: date, changedSinceUTC: changedSinceUTC)
-            return (lr, checks, curUTC, self.locationNames[lr] ?? lr)
+            do {
+              let (checks, curUTC) = try await self.fetchGuestChecksWithRetry(configuration: cfg, token: token, locRef: lr, date: date, changedSinceUTC: changedSinceUTC)
+              return (lr, .success((checks: checks, curUTC: curUTC, name: self.locationNames[lr] ?? lr)))
+            } catch {
+              print("⚠️ [REFRESH] getGuestChecks failed for \(lr): \(error.localizedDescription)")
+              return (lr, .failure(error))
+            }
           }
+      }
+      for await result in group {
+        results.append(result)
+      }
+    }
+    
+    // Process results sequentially to avoid concurrency issues
+    for (lr, result) in results {
+      switch result {
+      case .success(let payload):
+        let checks = payload.checks
+        let curUTC = payload.curUTC
+        let name = payload.name
+        // For immediate KPIs, use delta-only; merge will be done before persistence
+        let valid = checks.filter { $0.cancelFlag == false }
+        let sales = valid.reduce(0.0) { $0 + $1.chkTtl }
+        let tickets = valid.count
+        
+        if let prev = aggregate[lr] {
+          aggregate[lr] = (sales: prev.sales + sales, tickets: prev.tickets + tickets, name: name)
+        } else {
+          aggregate[lr] = (sales: sales, tickets: tickets, name: name)
         }
-        for try await (lr, checks, curUTC, name) in group {
-          let existing = existingAllMap[lr] ?? []
-          let existingIds = Set(existing.map { $0.guestCheckId })
-          let newOnes = checks.filter { !existingIds.contains($0.guestCheckId) }
-          let merged = existing + newOnes
-          // Update in-memory structures only (no writes yet)
-          let validMerged = merged.filter { $0.cancelFlag == false }
-          let mergedSales = validMerged.reduce(0.0) { $0 + $1.chkTtl }
-          let mergedTickets = validMerged.count
-          aggregate[lr] = (sales: mergedSales, tickets: mergedTickets, name: name)
-          // Stage final cache row for later bulk persistence
-          allUpserts.append(CacheInsert(
-            org_identifier: cfg.org_identifier,
-            loc_ref: lr,
-            bus_dt: Self.busDateString(date),
-            cur_utc: Self.normalizeUTC(curUTC),
-            guest_checks: merged.map { TicketRow(guestCheckId: $0.guestCheckId, chkTtl: $0.chkTtl, cancelFlag: $0.cancelFlag) },
-            updated_at: Self.nowISO8601(),
-            configuration_id: cfg.id.uuidString
-          ))
-          await MainActor.run {
-            completed += 1
-            progress?(completed, locRefs.count, LocationProgress(locRef: lr, name: name, sales: mergedSales, tickets: mergedTickets))
-          }
-        }
+        
+        oracleResults.append((lr, checks, curUTC, name))
+        completed += 1
+        let agg = aggregate[lr]!
+        progress?(completed, locRefs.count, LocationProgress(locRef: lr, name: name, sales: agg.sales, tickets: agg.tickets))
+      case .failure:
+        completed += 1
+        progress?(completed, locRefs.count, nil)
       }
     }
 
     // Phase 2: persist to Supabase after all Oracle calls complete
-    if !allUpserts.isEmpty {
-      for chunk in allUpserts.chunked(into: 100) {
-        try await self.bulkUpsertGuestChecksCache(entries: chunk)
+    // Build upserts by merging with existing cache only for locations that changed
+    let changedLocs = Array(Set(oracleResults.map { $0.locRef }))
+    var existingMap = try await self.loadExistingChecksMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: changedLocs)
+    var allUpserts: [CacheInsert] = []
+    for item in oracleResults {
+      var existing = existingMap[item.locRef] ?? []
+      // Safety net: if batch read missed this locRef, try single-read before overwriting
+      if existing.isEmpty {
+        if let single = try await self.loadGuestChecksCache(org: cfg.org_identifier, locRef: item.locRef, date: date, configId: cfg.id)?.checks {
+          existing = single
+          existingMap[item.locRef] = single
+        }
+      }
+      let existingIds = Set(existing.map { $0.guestCheckId })
+      let newOnes = item.checks.filter { !existingIds.contains($0.guestCheckId) }
+      let merged = existing + newOnes
+      allUpserts.append(CacheInsert(
+        org_identifier: cfg.org_identifier,
+        loc_ref: item.locRef,
+        bus_dt: Self.busDateString(date),
+        cur_utc: Self.normalizeUTC(item.curUTC),
+        guest_checks: merged.map { TicketRow(
+          guestCheckId: $0.guestCheckId,
+          chkNum: $0.chkNum,
+          chkTtl: $0.chkTtl,
+          clsdFlag: $0.clsdFlag,
+          clsdLcl: $0.clsdLcl,
+          opnLcl: $0.opnLcl,
+          otNum: $0.otNum,
+          cancelFlag: $0.cancelFlag
+        ) },
+        updated_at: Self.nowISO8601(),
+        configuration_id: cfg.id.uuidString
+      ))
+    }
+    if !allUpserts.isEmpty { for chunk in allUpserts.chunked(into: 100) { try await self.bulkUpsertGuestChecksCache(entries: chunk) } }
+    // Merge delta aggregate with existing aggregate to avoid shrinking totals on subsequent refreshes
+    let existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
+    var finalAgg: [String:(sales: Double, tickets: Int, name: String)] = existingAgg
+    for (k, v) in aggregate {
+      if let prev = finalAgg[k] {
+        finalAgg[k] = (sales: prev.sales + v.sales, tickets: prev.tickets + v.tickets, name: v.name.isEmpty ? prev.name : v.name)
+      } else {
+        finalAgg[k] = v
       }
     }
     // Save final aggregate once
-    try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: aggregate)
+    try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: finalAgg)
     print("✅ [REFRESH] Completed manual refresh. Locations=\(locRefs.count) aggregates=\(aggregate.count)")
   }
 
@@ -111,7 +180,7 @@ final class RefreshService {
   private func fetchFullConfiguration(_ id: UUID) async throws -> FullConfiguration {
     let rows: [FullConfiguration] = try await client
       .from("biapi_configurations")
-      .select("id, configuration_name, base_url, auth_url, client_id, org_identifier, batch_size, default_loc_ref")
+      .select("id, configuration_name, base_url, auth_url, client_id, org_identifier, batch_size, default_loc_ref, loc_ref_blacklist")
       .eq("id", value: id)
       .limit(1)
       .execute()
@@ -152,7 +221,7 @@ final class RefreshService {
     let body = ["include": "locations.locRef,locations.name,locations.active,curUTC"]
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     print("🔄 [REFRESH] Calling getLocationDimensions → \(url.absoluteString)")
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await urlSession.data(for: req)
     let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
     print("🔄 [REFRESH] getLocationDimensions status=\(status) bytes=\(data.count)")
     if status != 200 {
@@ -161,11 +230,40 @@ final class RefreshService {
       throw NSError(domain: "Refresh", code: status, userInfo: [NSLocalizedDescriptionKey: "Location Dimensions Failed"])
     }
     let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-    let arr = (json?["locations"] as? [[String: Any]] ?? []).filter { ($0["active"] as? Bool) == true }
+    let all = (json?["locations"] as? [[String: Any]] ?? [])
+    let patterns = (cfg.loc_ref_blacklist ?? []).map { $0.lowercased() }
     var refs: [String] = []
-    for o in arr {
-      if let r = o["locRef"] as? String { refs.append(r); locationNames[r] = (o["name"] as? String) ?? r }
+    #if DEBUG
+    var excludedLogs: [(String, String, String)] = [] // locRef, name, pattern
+    #endif
+    for loc in all {
+      guard let active = loc["active"] as? Bool, active == true else { continue }
+      guard let r = loc["locRef"] as? String else { continue }
+      let name = (loc["name"] as? String) ?? r
+      if patterns.isEmpty { refs.append(r); locationNames[r] = name; continue }
+      let lr = r.lowercased(); let nm = name.lowercased()
+      if let hit = patterns.first(where: { lr.contains($0) || nm.contains($0) }) {
+        #if DEBUG
+        excludedLogs.append((r, name, hit))
+        #endif
+        continue
+      }
+      refs.append(r); locationNames[r] = name
     }
+    #if DEBUG
+    if !patterns.isEmpty {
+      print("🔗 [BLACKLIST] Patterns (\(patterns.count)): \(patterns)")
+      if !excludedLogs.isEmpty {
+        print("🔗 [BLACKLIST] Excluding \(excludedLogs.count) locations:")
+        for (i, e) in excludedLogs.prefix(20).enumerated() {
+          print("   \(i+1). \(e.0) (\(e.1)) → pattern=\(e.2)")
+        }
+        if excludedLogs.count > 20 { print("   … (\(excludedLogs.count - 20) more)") }
+      } else {
+        print("🔗 [BLACKLIST] No locations excluded by blacklist")
+      }
+    }
+    #endif
     print("🔄 [REFRESH] Active locations fetched: \(refs.count)")
     return refs
   }
@@ -187,7 +285,7 @@ final class RefreshService {
     if let changedSinceUTC { payload["changedSinceUTC"] = changedSinceUTC }
     req.httpBody = try JSONSerialization.data(withJSONObject: payload)
     //print("🔄 [REFRESH] getGuestChecks loc=\(locRef) changedSinceUTC=\(changedSinceUTC ?? "<nil>")")
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await urlSession.data(for: req)
     let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
     if status != 200 {
       let bodyTxt = String(data: data, encoding: .utf8) ?? "<binary>"
@@ -203,8 +301,48 @@ final class RefreshService {
     return (checks, curUTC)
   }
 
+  private func fetchGuestChecksWithRetry(configuration cfg: FullConfiguration, token: String, locRef: String, date: Date, changedSinceUTC: String?, maxRetries: Int = 2) async throws -> ([GuestCheck], String) {
+    var attempt = 0
+    var lastError: Error?
+    while attempt <= maxRetries {
+      do {
+        return try await fetchGuestChecks(configuration: cfg, token: token, locRef: locRef, date: date, changedSinceUTC: changedSinceUTC)
+      } catch {
+        lastError = error
+        let ns = error as NSError
+        // Retry on network timeouts/transient errors or 5xx
+        let shouldRetry: Bool = {
+          if ns.domain == NSURLErrorDomain {
+            return [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed].contains(ns.code)
+          }
+          if ns.domain == "Refresh" { return (500...599).contains(ns.code) }
+          return false
+        }()
+        if attempt < maxRetries && shouldRetry {
+          let backoff: Double = 0.5 * pow(2.0, Double(attempt)) // 0.5s, 1.0s, 2.0s ...
+          print("↻ [RETRY] getGuestChecks \(locRef) attempt \(attempt+1)/\(maxRetries+1) after \(String(format: "%.1f", backoff))s — error: \(ns.localizedDescription)")
+          try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+          attempt += 1
+          continue
+        } else {
+          throw error
+        }
+      }
+    }
+    throw lastError ?? NSError(domain: "Refresh", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unknown error in retry wrapper"])
+  }
+
   // MARK: - Supabase cache detail
-  private struct TicketRow: Encodable { let guestCheckId: Int; let chkTtl: Double; let cancelFlag: Bool }
+  private struct TicketRow: Encodable {
+    let guestCheckId: Int
+    let chkNum: Int?
+    let chkTtl: Double
+    let clsdFlag: Bool?
+    let clsdLcl: String?
+    let opnLcl: String?
+    let otNum: Int?
+    let cancelFlag: Bool
+  }
   private struct CacheInsert: Encodable {
     let org_identifier: String
     let loc_ref: String
@@ -244,8 +382,16 @@ final class RefreshService {
     let curUTC = row["cur_utc"] as? String ?? ""
     let checks = (row["guest_checks"] as? [[String: Any]] ?? []).compactMap { d -> GuestCheck? in
       guard let id = d["guestCheckId"] as? Int, let ttl = d["chkTtl"] as? Double else { return nil }
-      let cancel = d["cancelFlag"] as? Bool ?? false
-      return GuestCheck(guestCheckId: id, chkTtl: ttl, cancelFlag: cancel)
+      return GuestCheck(
+        guestCheckId: id,
+        chkNum: d["chkNum"] as? Int,
+        chkTtl: ttl,
+        clsdFlag: d["clsdFlag"] as? Bool,
+        clsdLcl: d["clsdLcl"] as? String,
+        opnLcl: d["opnLcl"] as? String,
+        otNum: d["otNum"] as? Int,
+        cancelFlag: (d["cancelFlag"] as? Bool) ?? false
+      )
     }
     return (curUTC: curUTC.replacingOccurrences(of: "+00:00", with: ""), checks: checks)
   }

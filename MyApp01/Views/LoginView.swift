@@ -21,7 +21,7 @@ struct LoginView: View {
                     Image(systemName: "hexagon.fill")
                         .font(.system(size: 48))
                         .foregroundStyle(LinearGradient(colors: [.purple, .blue], startPoint: .top, endPoint: .bottom))
-                    Text("Benvenuto")
+                    Text("Welcome")
                         .font(.largeTitle.bold())
                     Text("Accedi per continuare")
                         .foregroundColor(.secondary)
@@ -30,7 +30,7 @@ struct LoginView: View {
                 VStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Email").font(.caption).foregroundColor(.secondary)
-                        TextField("nome@azienda.it", text: $email)
+                        TextField("name@company.it", text: $email)
                             .textContentType(.emailAddress)
                             .keyboardType(.emailAddress)
                             .textInputAutocapitalization(.never)
@@ -65,12 +65,12 @@ struct LoginView: View {
                     .disabled(isLoading)
 
                     HStack {
-                        Button("Crea account") {
+                        Button("Create account") {
                             Task { await signUp() }
                         }
                         .disabled(isLoading)
                         Spacer()
-                        Button("Password dimenticata?") {
+                        Button("Forgot password") {
                             Task { await resetPassword() }
                         }
                         .disabled(isLoading)
@@ -81,7 +81,7 @@ struct LoginView: View {
                 .cornerRadius(16)
                 .shadow(color: .black.opacity(0.05), radius: 12, x: 0, y: 6)
 
-                Separator(text: "Oppure")
+                Separator(text: "Or")
 
                 let isSimulator: Bool = {
                     #if targetEnvironment(simulator)
@@ -105,7 +105,7 @@ struct LoginView: View {
                               let tokenData = credential.identityToken,
                               let idToken = String(data: tokenData, encoding: .utf8),
                               let rawNonce = currentNonce else {
-                            errorMessage = "Impossibile completare l'accesso con Apple"
+                            errorMessage = "Unable to sign in with Apple"
                             return
                         }
                         Task {
@@ -132,8 +132,35 @@ struct LoginView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .disabled(isSimulator || isLoading)
 
+                // Google Sign-In
+                Button {
+                    Task {
+                        errorMessage = nil
+                        isLoading = true
+                        defer { isLoading = false }
+                        do {
+                            let email = try await AuthService.shared.signInWithGoogle()
+                            onAuthenticated(email)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isLoading { ProgressView().tint(.white) }
+                        Image(systemName: "g.circle.fill")
+                        Text("Sign in with Google").bold()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Color.red)
+                    .foregroundColor(.white)
+                    .cornerRadius(12)
+                }
+                .disabled(isLoading)
+
                 if isSimulator {
-                    Text("Sign in with Apple non è supportato sul simulatore. Prova su un dispositivo reale.")
+                    Text("Sign in with Apple is not supported on the simulator. Please try on a real device.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
 
