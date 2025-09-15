@@ -30,6 +30,7 @@ struct HomeView: View {
     @State private var isPreloading: Bool = false
     @State private var refreshDone: Int = 0
     @State private var refreshTotal: Int = 0
+    @State private var isWritingDB: Bool = false
     // Transient in-memory live data during refresh (not persisted on device)
     @State private var liveByLoc: [String:(name: String, revenue: Double, orders: Int)] = [:]
     // Track current reload task to avoid overlapping updates
@@ -63,7 +64,14 @@ struct HomeView: View {
                                         .monospaced()
                                     if isRefreshing {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            if isPreloading || refreshDone == 0 {
+                                            if isWritingDB {
+                                                HStack(spacing: 8) {
+                                                    ProgressView().scaleEffect(0.8)
+                                                    Text("Writing to database…")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            } else if isPreloading || refreshDone == 0 {
                                                 HStack(spacing: 8) {
                                                     ProgressView().scaleEffect(0.8)
                                                     if refreshTotal > 0 {
@@ -188,7 +196,8 @@ struct HomeView: View {
                         SectionHeader(title: "Tendenza Settimanale")
                         Spacer()
                         if let code = selectedLocCode {
-                            Text(code)
+                            let label = topLocations.first(where: { $0.code == code })?.name ?? code
+                            Text(label)
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
@@ -381,8 +390,8 @@ private struct KPIGrid: View {
         let columns = [GridItem(.adaptive(minimum: 130), spacing: 12, alignment: .top)]
         LazyVGrid(columns: columns, spacing: 12) {
             KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green)
-            KPI(title: "Ordini", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
-            KPI(title: "Scontrino medio", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
+            KPI(title: "order", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
+            KPI(title: "Average check", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
             KPI(title: "Locations", value: locationNonZeroCount.formatted(.number.grouping(.automatic)), icon: "testtube.2", color: .orange)
         }
     }
@@ -841,11 +850,12 @@ extension HomeView {
         guard let uid = userId, let config = selectedConfiguration else { return }
         isRefreshing = true
         isPreloading = true
+        isWritingDB = false
         refreshDone = 0
         refreshTotal = 0
         liveByLoc = [:]
         loadError = nil
-        defer { isRefreshing = false; isPreloading = false }
+        defer { isRefreshing = false; isPreloading = false; isWritingDB = false }
         do {
             try await RefreshService.shared.refresh(
                 date: selectedDate,
@@ -853,6 +863,13 @@ extension HomeView {
                 configurationId: config.id
             ) { done, total, progress in
                 // Update progress bar
+                if let p = progress, p.locRef == "__DB_WRITE__" {
+                    isWritingDB = true
+                    isPreloading = false
+                    refreshDone = total
+                    refreshTotal = total
+                    return
+                }
                 refreshDone = done
                 refreshTotal = total
                 if done > 0 || progress != nil { isPreloading = false }

@@ -72,7 +72,6 @@ final class RefreshService {
     // Preload only curUTC (single pass, chunked)
     let curUTCMap = try await self.loadCurUTCMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
     var aggregate: [String: (sales: Double, tickets: Int, name: String)] = [:]
-    var completed = 0
 
     // Legacy/Oracle mode: TaskGroup over all locations (no batches)
     var oracleResults: [(locRef: String, checks: [GuestCheck], curUTC: String, name: String)] = []
@@ -91,8 +90,11 @@ final class RefreshService {
             }
           }
       }
+      var completedInGroup = 0
       for await result in group {
         results.append(result)
+        completedInGroup += 1
+        await MainActor.run { progress?(completedInGroup, locRefs.count, nil) }
       }
     }
     
@@ -115,13 +117,14 @@ final class RefreshService {
         }
         
         oracleResults.append((lr, checks, curUTC, name))
-        completed += 1
-        let agg = aggregate[lr]!
-        progress?(completed, locRefs.count, LocationProgress(locRef: lr, name: name, sales: agg.sales, tickets: agg.tickets))
       case .failure:
-        completed += 1
-        progress?(completed, locRefs.count, nil)
+        break
       }
+    }
+
+    // Notify UI: moving to DB write phase
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__DB_WRITE__", name: "DB_WRITE", sales: 0, tickets: 0))
     }
 
     // Phase 2: persist to Supabase after all Oracle calls complete
@@ -139,8 +142,13 @@ final class RefreshService {
         }
       }
       let existingIds = Set(existing.map { $0.guestCheckId })
-      let newOnes = item.checks.filter { !existingIds.contains($0.guestCheckId) }
-      let merged = existing + newOnes
+      // Only consider checks with positive amount
+      let newOnes = item.checks.filter { !existingIds.contains($0.guestCheckId) && $0.chkTtl > 0 }
+      var merged = existing + newOnes
+      // Remove any zero-amount checks that might be in the previous cache
+      merged.removeAll { $0.chkTtl <= 0 }
+      // Skip writing empty JSON to reduce DB churn and size
+      if merged.isEmpty { continue }
       allUpserts.append(CacheInsert(
         org_identifier: cfg.org_identifier,
         loc_ref: item.locRef,
