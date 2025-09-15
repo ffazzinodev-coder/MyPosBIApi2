@@ -24,8 +24,7 @@ struct ReceiptDetailView: View {
             } else if lines.isEmpty {
                 Text("Nessun dettaglio scontrino").foregroundColor(.secondary)
             } else {
-                // Single Text block with explicit newlines. Fixed horizontal size so it never wraps,
-                // enabling horizontal scrolling to reveal long lines.
+                // Thermal-paper styled receipt with tear edges and subtle shadow.
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
                     Text(lines.joined(separator: "\n"))
                         .font(.system(size: fontSize, weight: .regular, design: .monospaced))
@@ -33,9 +32,29 @@ struct ReceiptDetailView: View {
                         .textSelection(.enabled)
                         .lineLimit(nil)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.vertical, 12)
-                        .padding(.horizontal, 16)
+                        .padding(16)
+                        .background(
+                            ZStack {
+                                // Thermal paper color (slightly warm white)
+                                Color(white: 0.985)
+                                // Tear edges top & bottom
+                                VStack(spacing: 0) {
+                                    ZigZag()
+                                        .fill(Color(white: 0.985))
+                                        .frame(height: 10)
+                                        .rotationEffect(.degrees(180))
+                                    Spacer(minLength: 0)
+                                    ZigZag()
+                                        .fill(Color(white: 0.985))
+                                        .frame(height: 10)
+                                }
+                            }
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 3)
+                        .padding(16)
                 }
+                .background(Color(UIColor.systemGroupedBackground))
             }
         }
         .navigationTitle("#\(formattedCheckNumber(ticket))")
@@ -73,5 +92,27 @@ struct ReceiptDetailView: View {
             parts.append(String(rev[start..<end]))
         }
         return parts.map { String($0.reversed()) }.reversed().joined(separator: ".")
+    }
+}
+
+// MARK: - Tear edge shape for receipt
+struct ZigZag: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let step: CGFloat = 6
+        let amp: CGFloat = 6
+        var x: CGFloat = 0
+        var up = true
+        path.move(to: .zero)
+        while x <= rect.width {
+            let y = up ? 0 : amp
+            path.addLine(to: CGPoint(x: x, y: y))
+            x += step
+            up.toggle()
+        }
+        path.addLine(to: CGPoint(x: rect.width, y: rect.height))
+        path.addLine(to: CGPoint(x: 0, y: rect.height))
+        path.closeSubpath()
+        return path
     }
 }

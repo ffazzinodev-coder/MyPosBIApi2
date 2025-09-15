@@ -642,32 +642,107 @@ extension HomeView {
 // MARK: - Trend Card
 private struct WeeklyTrendCard: View {
     let points: [DailyPoint]
+    @State private var selectedDate: Date? = nil
     var body: some View {
-        Chart(points) { p in
-            BarMark(
-                x: .value("Giorno", label(for: p.date)),
-                y: .value("Revenue", p.revenue)
-            )
-            .foregroundStyle(LinearGradient(colors: [.blue.opacity(0.8), .purple.opacity(0.8)], startPoint: .top, endPoint: .bottom))
-            .annotation(position: .top, alignment: .center) {
-                if p.revenue > 0 {
-                    Text(formatEuroAbbrev(p.revenue))
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
+        // Ensure stable order and stable domain to avoid squashed curves
+        let sorted = points.sorted { $0.date < $1.date }
+        let minPoint = sorted.min(by: { $0.revenue < $1.revenue })
+        let maxPoint = sorted.max(by: { $0.revenue < $1.revenue })
+        let maxVal = max(sorted.map { $0.revenue }.max() ?? 0, 1)
+        let yTop = maxVal * 1.18
+        Chart {
+            ForEach(sorted) { p in
+                AreaMark(
+                    x: .value("Giorno", p.date),
+                    y: .value("Revenue", p.revenue)
+                )
+                .interpolationMethod(.monotone)
+                .foregroundStyle(LinearGradient(colors: [Color.accentColor.opacity(0.22), Color.accentColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
+            }
+            ForEach(sorted) { p in
+                LineMark(
+                    x: .value("Giorno", p.date),
+                    y: .value("Revenue", p.revenue)
+                )
+                .interpolationMethod(.monotone)
+                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                .foregroundStyle(Color.accentColor)
+            }
+            ForEach(sorted) { p in
+                PointMark(
+                    x: .value("Giorno", p.date),
+                    y: .value("Revenue", p.revenue)
+                )
+                .symbolSize(16)
+                .foregroundStyle(Color.accentColor.opacity(0.6))
+            }
+            if let minPoint {
+                PointMark(x: .value("Giorno", minPoint.date), y: .value("Revenue", minPoint.revenue))
+                    .symbol(.circle)
+                    .symbolSize(60)
+                    .foregroundStyle(Color.red)
+                    .annotation(position: .bottom, alignment: .center) {
+                        Text(formatEuroAbbrev(minPoint.revenue)).font(.caption2).foregroundColor(.red)
+                    }
+            }
+            if let maxPoint {
+                PointMark(x: .value("Giorno", maxPoint.date), y: .value("Revenue", maxPoint.revenue))
+                    .symbol(.circle)
+                    .symbolSize(60)
+                    .foregroundStyle(Color.green)
+                    .annotation(position: .top, alignment: .center) {
+                        Text(formatEuroAbbrev(maxPoint.revenue)).font(.caption2).foregroundColor(.green)
+                    }
+            }
+            // Selection indicator (snap to nearest point; no domain shift)
+            if let selectedDate, let sel = sorted.min(by: { abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate)) }) {
+                PointMark(x: .value("Giorno", sel.date), y: .value("Revenue", sel.revenue))
+                    .symbol(.circle)
+                    .symbolSize(80)
+                    .foregroundStyle(Color.accentColor)
+                    .annotation(position: .top, alignment: .center) {
+                        Text(formatEuroExact(sel.revenue)).font(.caption2.weight(.semibold))
+                    }
+            }
+        }
+        .chartXScale(domain: (sorted.first?.date ?? Date()) ... (sorted.last?.date ?? Date()))
+        .chartYScale(domain: 0...yTop)
+        .chartXAxis {
+            AxisMarks(values: sorted.map { $0.date }) { value in
+                AxisValueLabel() {
+                    if let d = value.as(Date.self) { Text(shortWeekday(d)) }
+                }.font(.caption2)
             }
         }
         .chartYAxis {
-            AxisMarks(position: .leading)
+            AxisMarks(position: .leading) { AxisGridLine(); AxisValueLabel().font(.caption2) }
         }
-        .chartXAxis {
-            AxisMarks(values: points.map { label(for: $0.date) }) { value in
-                AxisValueLabel(centered: true)
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let frame = geo[proxy.plotAreaFrame]
+                            let xInPlot = value.location.x - frame.origin.x
+                            if let d: Date = proxy.value(atX: xInPlot) {
+                                selectedDate = d
+                            }
+                        }
+                        .onEnded { _ in
+                            // Fade selection after a short delay
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { selectedDate = nil }
+                        }
+                    )
             }
         }
     }
     private func label(for date: Date) -> String {
         let fmt = DateFormatter(); fmt.locale = Locale(identifier: "it_IT"); fmt.dateFormat = "dd MMM"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: date)
+    }
+
+    private func shortWeekday(_ date: Date) -> String {
+        let fmt = DateFormatter(); fmt.locale = Locale(identifier: "it_IT"); fmt.dateFormat = "E"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
         return fmt.string(from: date)
     }
 
@@ -683,6 +758,10 @@ private struct WeeklyTrendCard: View {
         } else {
             return value.formatted(.currency(code: "EUR").precision(.fractionLength(0)))
         }
+    }
+
+    private func formatEuroExact(_ value: Double) -> String {
+        value.formatted(.currency(code: "EUR").precision(.fractionLength(2)))
     }
 }
 
