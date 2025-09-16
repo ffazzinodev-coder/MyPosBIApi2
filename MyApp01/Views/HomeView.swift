@@ -17,6 +17,9 @@ struct HomeView: View {
     @State private var searchText: String = ""
     @State private var weeklyAll: [DailyPoint] = []
     @State private var weeklyByLoc: [String: [DailyPoint]] = [:]
+    @State private var hourlyPoints: [TicketService.HourlyPoint] = []
+    @State private var pctVsYesterday: Double? = nil
+    @State private var pctVsWeek: Double? = nil
     @State private var locationCount: Int = 0            // total locations for day
     @State private var locationNonZeroCount: Int = 0     // locations with orders > 0
     @State private var selectedLocCode: String? = nil
@@ -140,7 +143,9 @@ struct HomeView: View {
                         orders: displayedOrders,
                         averageCheck: displayedOrders > 0 ? displayedRevenue / Double(displayedOrders) : 0,
                         locationCount: locationCount,
-                        locationNonZeroCount: locationNonZeroCount
+                        locationNonZeroCount: locationNonZeroCount,
+                        pctVsYesterday: pctVsYesterday,
+                        pctVsWeek: pctVsWeek
                     )
 
                     if !filteredLocations.isEmpty {
@@ -193,7 +198,7 @@ struct HomeView: View {
                     }
 
                     HStack {
-                        SectionHeader(title: "Tendenza Settimanale")
+                        SectionHeader(title: "Week Sales")
                         Spacer()
                         if let code = selectedLocCode {
                             let label = topLocations.first(where: { $0.code == code })?.name ?? code
@@ -212,6 +217,15 @@ struct HomeView: View {
                         .onTapGesture { if selectedLocCode != nil { selectedLocCode = nil } }
                     if isLoading { ProgressView().padding(.top, 4) }
                     if let loadError { Text(loadError).foregroundColor(.red).font(.footnote) }
+
+                    // Hourly Sales section
+                    HStack {
+                        SectionHeader(title: "Hourly Sales")
+                        Spacer()
+                    }
+                    HourlySalesCard(points: hourlyPoints)
+                        .frame(height: 180)
+                        .padding(.top, 4)
                 }
                 .padding()
             }
@@ -263,6 +277,22 @@ struct HomeView: View {
             }
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Cerca location o codice")
             .sheet(isPresented: $showConfigPicker) { configurationPicker }
+            .onChange(of: selectedLocCode) { _, newCode in
+                // Refetch hourly when location filter changes (keep other widgets reactive without reload)
+                guard let configId = selectedConfiguration?.id else { return }
+                Task { @MainActor in
+                    do {
+                        let hp = try await TicketService.shared.fetchHourlySales(date: selectedDate, configurationId: configId, locRef: newCode)
+                        hourlyPoints = hp
+                        // Recompute comparison KPIs for the selected location
+                        await computeComparisonKPIs(configId: configId)
+                    } catch {
+                        #if DEBUG
+                        print("[Home] Hourly refetch failed: \(error.localizedDescription)")
+                        #endif
+                    }
+                }
+            }
         }
     }
 }
@@ -384,24 +414,36 @@ private struct KPIGrid: View {
     let averageCheck: Double
     let locationCount: Int
     let locationNonZeroCount: Int
+    let pctVsYesterday: Double?
+    let pctVsWeek: Double?
 
     var body: some View {
         // Adaptive per migliore leggibilità e allineamento su vari dispositivi
         let columns = [GridItem(.adaptive(minimum: 130), spacing: 12, alignment: .top)]
         LazyVGrid(columns: columns, spacing: 12) {
-            KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green)
+            KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green, trailingPercents: trailing)
             KPI(title: "order", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
             KPI(title: "Average check", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
             KPI(title: "Locations", value: locationNonZeroCount.formatted(.number.grouping(.automatic)), icon: "testtube.2", color: .orange)
         }
     }
+
+    private var trailing: [TrailingPercent] {
+        var items: [TrailingPercent] = []
+        if let p = pctVsYesterday { items.append(TrailingPercent(label: "vs d-1", value: p)) }
+        if let p = pctVsWeek { items.append(TrailingPercent(label: "vs -7d", value: p)) }
+        return items
+    }
 }
+
+private struct TrailingPercent: Identifiable { let id = UUID(); let label: String; let value: Double }
 
 private struct KPI: View {
     let title: String
     let value: String
     let icon: String
     let color: Color
+    var trailingPercents: [TrailingPercent] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -432,6 +474,26 @@ private struct KPI: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.primary.opacity(0.06), lineWidth: 1)
         )
+        .overlay(alignment: .topTrailing) {
+            if !trailingPercents.isEmpty {
+                VStack(alignment: .trailing, spacing: 4) {
+                    ForEach(trailingPercents) { item in
+                        let v = item.value
+                        let sign = v >= 0 ? "+" : ""
+                        let color: Color = v >= 0 ? .green : .red
+                        HStack(spacing: 4) {
+                            Text(item.label).foregroundColor(.secondary)
+                            Text("\(sign)\(abs(v).formatted(.percent.precision(.fractionLength(0))))")
+                                .foregroundColor(color)
+                                .monospacedDigit()
+                        }
+                        .font(.caption2.weight(.semibold))
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.trailing, 8)
+            }
+        }
     }
 }
 
@@ -498,9 +560,21 @@ extension HomeView {
             locationNonZeroCount = data.topLocations.filter { $0.orders > 0 }.count
             weeklyAll = series.all
             weeklyByLoc = series.byLocation
+            // Hourly distribution (uses guest checks); respect selected location if present
+            do {
+                let hp = try await TicketService.shared.fetchHourlySales(date: selectedDate, configurationId: configId, locRef: selectedLocCode)
+                hourlyPoints = hp
+            } catch {
+                #if DEBUG
+                print("[Home] Hourly fetch failed: \(error.localizedDescription)")
+                #endif
+                hourlyPoints = (0...23).map { .init(hour: $0, revenue: 0) }
+            }
             #if DEBUG
             print("[Home] KPI revenue=\(revenue) orders=\(orders) avg=\(orders > 0 ? revenue/Double(orders) : 0)")
             #endif
+            // Compute comparison KPIs
+            await computeComparisonKPIs(configId: configId)
         } catch {
             // Treat various cancellation forms without clearing UI
             let nsErr = error as NSError
@@ -520,6 +594,7 @@ extension HomeView {
             locationNonZeroCount = 0
             weeklyAll = []
             weeklyByLoc = [:]
+            hourlyPoints = (0...23).map { .init(hour: $0, revenue: 0) }
             loadError = error.localizedDescription
             #if DEBUG
             print("[Home] Load error: \(error.localizedDescription)")
@@ -801,6 +876,130 @@ private struct WeeklyTrendCard: View {
     }
 }
 
+// MARK: - Hourly Sales Card
+private struct HourlySalesCard: View {
+    let points: [TicketService.HourlyPoint]
+    @State private var selectedHour: Int? = nil
+    var body: some View {
+        let sorted = points.sorted { $0.hour < $1.hour }
+        // Top-2 positive peaks (distinct hours) with separation >= 3h
+        let positives = points.filter { $0.revenue > 0 }
+            .sorted { $0.revenue > $1.revenue }
+        let maxPoint = positives.first
+        let secondPoint: TicketService.HourlyPoint? = {
+            guard let maxPoint else { return nil }
+            let threshold = 3 // hours
+            return positives.dropFirst().first { abs($0.hour - maxPoint.hour) >= threshold }
+        }()
+        let maxVal = max(sorted.map { $0.revenue }.max() ?? 0, 1)
+        let yTop = maxVal * 1.18
+        Chart {
+            ForEach(sorted, id: \.hour) { p in
+                LineMark(
+                    x: .value("Ora", p.hour),
+                    y: .value("Revenue", p.revenue)
+                )
+                .interpolationMethod(.monotone)
+                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                .foregroundStyle(Color.accentColor)
+            }
+            ForEach(sorted, id: \.hour) { p in
+                PointMark(
+                    x: .value("Ora", p.hour),
+                    y: .value("Revenue", p.revenue)
+                )
+                .symbolSize(16)
+                .foregroundStyle(Color.accentColor.opacity(0.6))
+            }
+            if let maxPoint, maxPoint.revenue > 0 {
+                PointMark(
+                    x: .value("Ora", maxPoint.hour),
+                    y: .value("Revenue", maxPoint.revenue)
+                )
+                .symbol(.circle)
+                .symbolSize(60)
+                .foregroundStyle(Color.green)
+                .annotation(position: .top, alignment: .center) {
+                    Text(maxPoint.revenue.formatted(.currency(code: "EUR").precision(.fractionLength(0))))
+                        .font(.caption2)
+                        .foregroundColor(.green)
+                }
+            }
+            if let secondPoint {
+                PointMark(
+                    x: .value("Ora", secondPoint.hour),
+                    y: .value("Revenue", secondPoint.revenue)
+                )
+                .symbol(.circle)
+                .symbolSize(50)
+                .foregroundStyle(Color.green.opacity(0.85))
+                .annotation(position: .top, alignment: .center) {
+                    Text(secondPoint.revenue.formatted(.currency(code: "EUR").precision(.fractionLength(0))))
+                        .font(.caption2)
+                        .foregroundColor(.green)
+                }
+            }
+            if let selectedHour,
+               let sel = sorted.first(where: { $0.hour == selectedHour }) {
+                PointMark(x: .value("Ora", sel.hour), y: .value("Revenue", sel.revenue))
+                    .symbol(.circle)
+                    .symbolSize(80)
+                    .foregroundStyle(Color.accentColor)
+                    .annotation(position: .top, alignment: .center) {
+                        VStack(spacing: 2) {
+                            Text(String(format: "%02d:00", sel.hour))
+                            Text(sel.revenue.formatted(.currency(code: "EUR").precision(.fractionLength(0))))
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(UIColor.systemBackground))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.06), radius: 3, x: 0, y: 1)
+                    }
+            }
+        }
+        .chartXScale(domain: (-0.5)...(23.5))
+        .chartYScale(domain: 0...yTop)
+        .chartXAxis {
+            AxisMarks(values: Array(stride(from: 0, through: 23, by: 3))) { value in
+                AxisGridLine().foregroundStyle(Color.clear)
+                AxisTick()
+                AxisValueLabel(centered: true) {
+                    if let h = value.as(Int.self) { Text(String(format: "%02d", h)) }
+                }
+                .font(.caption2)
+            }
+        }
+        .chartYAxis(.hidden)
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let frame = geo[proxy.plotAreaFrame]
+                            let xInPlot = value.location.x - frame.origin.x
+                            if let xVal: Double = proxy.value(atX: xInPlot) {
+                                let h = Int((xVal).rounded())
+                                if (0...23).contains(h) { selectedHour = h }
+                            }
+                        }
+                        .onEnded { _ in
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { selectedHour = nil }
+                        }
+                    )
+            }
+        }
+        // No background or card container: keep transparent like weekly trend
+    }
+}
+
 // MARK: - Avatar View
 private struct UserAvatarView: View {
     let url: URL?
@@ -892,6 +1091,41 @@ extension HomeView {
         }
         // Clear transient memory to avoid lingering local cache
         liveByLoc.removeAll(keepingCapacity: false)
+    }
+
+    private func computeComparisonKPIs(configId: String) async {
+        let cal = Calendar.current
+        let isToday = cal.isDateInToday(selectedDate)
+        let now = Date()
+        let comps = cal.dateComponents([.hour, .minute], from: now)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        do {
+            let baseDate = selectedDate
+            let yDate = cal.date(byAdding: .day, value: -1, to: baseDate) ?? baseDate
+            let wDate = cal.date(byAdding: .day, value: -7, to: baseDate) ?? baseDate
+            let loc = selectedLocCode
+            let current: Double
+            if isToday {
+                current = try await TicketService.shared.fetchPartialRevenue(date: baseDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
+            } else {
+                current = try await TicketService.shared.fetchFullDayRevenue(date: baseDate, configurationId: configId, locRef: loc)
+            }
+            let denY: Double = isToday
+                ? try await TicketService.shared.fetchPartialRevenue(date: yDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
+                : try await TicketService.shared.fetchFullDayRevenue(date: yDate, configurationId: configId, locRef: loc)
+            let denW: Double = isToday
+                ? try await TicketService.shared.fetchPartialRevenue(date: wDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
+                : try await TicketService.shared.fetchFullDayRevenue(date: wDate, configurationId: configId, locRef: loc)
+            pctVsYesterday = denY > 0 ? (current / denY - 1.0) : nil
+            pctVsWeek = denW > 0 ? (current / denW - 1.0) : nil
+        } catch {
+            #if DEBUG
+            print("[Home] computeComparisonKPIs failed: \(error.localizedDescription)")
+            #endif
+            pctVsYesterday = nil
+            pctVsWeek = nil
+        }
     }
 
     private func ensureConfigurationAndLoad() async {
