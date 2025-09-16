@@ -34,6 +34,7 @@ struct HomeView: View {
     @State private var refreshDone: Int = 0
     @State private var refreshTotal: Int = 0
     @State private var isWritingDB: Bool = false
+    @State private var dbChunkLabel: String? = nil
     // Transient in-memory live data during refresh (not persisted on device)
     @State private var liveByLoc: [String:(name: String, revenue: Double, orders: Int)] = [:]
     // Track current reload task to avoid overlapping updates
@@ -68,11 +69,31 @@ struct HomeView: View {
                                     if isRefreshing {
                                         VStack(alignment: .leading, spacing: 6) {
                                             if isWritingDB {
-                                                HStack(spacing: 8) {
-                                                    ProgressView().scaleEffect(0.8)
-                                                    Text("Writing to database…")
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
+                                                // When DB write is in progress show linear progress and chunk label if available
+                                                if refreshTotal > 0 {
+                                                    VStack(alignment: .leading, spacing: 6) {
+                                                        ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
+                                                            .progressViewStyle(.linear)
+                                                            .tint(.accentColor)
+                                                        HStack(spacing: 8) {
+                                                            Text("Scrittura DB")
+                                                                .font(.caption2)
+                                                                .foregroundColor(.secondary)
+                                                            if let lbl = dbChunkLabel { Text(lbl).font(.caption2).foregroundColor(.secondary).monospaced() }
+                                                            Spacer()
+                                                            Text("\(refreshDone)/\(refreshTotal)")
+                                                                .font(.caption2)
+                                                                .foregroundColor(.secondary)
+                                                                .monospaced()
+                                                        }
+                                                    }
+                                                } else {
+                                                    HStack(spacing: 8) {
+                                                        ProgressView().scaleEffect(0.8)
+                                                        Text("Writing to database…")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                    }
                                                 }
                                             } else if isPreloading || refreshDone == 0 {
                                                 HStack(spacing: 8) {
@@ -967,16 +988,7 @@ private struct HourlySalesCard: View {
         }
         .chartXScale(domain: (-0.5)...(23.5))
         .chartYScale(domain: 0...yTop)
-        .chartXAxis {
-            AxisMarks(values: Array(stride(from: 0, through: 23, by: 3))) { value in
-                AxisGridLine().foregroundStyle(Color.clear)
-                AxisTick()
-                AxisValueLabel(centered: true) {
-                    if let h = value.as(Int.self) { Text(String(format: "%02d", h)) }
-                }
-                .font(.caption2)
-            }
-        }
+        .chartXAxis(.hidden)
         .chartYAxis(.hidden)
         .chartOverlay { proxy in
             GeometryReader { geo in
@@ -1062,10 +1074,12 @@ extension HomeView {
                 configurationId: config.id
             ) { done, total, progress in
                 // Update progress bar
-                if let p = progress, p.locRef == "__DB_WRITE__" {
+                if let p = progress, p.locRef.hasPrefix("__DB_WRITE") {
                     isWritingDB = true
                     isPreloading = false
-                    refreshDone = total
+                    // Show human-friendly chunk progress label (stored in LocationProgress.name)
+                    dbChunkLabel = p.name.isEmpty ? nil : p.name
+                    refreshDone = done
                     refreshTotal = total
                     return
                 }
@@ -1073,7 +1087,7 @@ extension HomeView {
                 refreshTotal = total
                 if done > 0 || progress != nil { isPreloading = false }
                 // If we received a location KPI snapshot, update in-memory aggregates for immediate UI
-                if let p = progress {
+                if let p = progress, !p.locRef.hasPrefix("__DB_WRITE") {
                     liveByLoc[p.locRef] = (name: p.name, revenue: p.sales, orders: p.tickets)
                     // Update visible KPIs from live data
                     let totals = liveByLoc.values.reduce((rev: 0.0, ord: 0)) { acc, v in (acc.rev + v.revenue, acc.ord + v.orders) }

@@ -20,7 +20,8 @@ final class RefreshService {
     cfg.timeoutIntervalForResource = 300
     cfg.waitsForConnectivity = true
     cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-    cfg.httpMaximumConnectionsPerHost = 8
+    // Increase parallel connections for many locations
+    cfg.httpMaximumConnectionsPerHost = 32
     return URLSession(configuration: cfg)
   }()
 
@@ -168,7 +169,27 @@ final class RefreshService {
         configuration_id: cfg.id.uuidString
       ))
     }
-    if !allUpserts.isEmpty { for chunk in allUpserts.chunked(into: 100) { try await self.bulkUpsertGuestChecksCache(entries: chunk) } }
+    if !allUpserts.isEmpty {
+      // Mark UI that DB write phase is starting (already sent an initial sentinel above, keep it)
+      let chunks = allUpserts.chunked(into: 25)
+      var written = 0
+      let total = allUpserts.count
+      for (idx, chunk) in chunks.enumerated() {
+        // Report attempt start for this chunk so UI switches to writing state immediately
+        let chunkLabel = "\(idx+1)/\(chunks.count)"
+        await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
+        do {
+          print("🔄 [REFRESH] Upserting chunk \(idx+1)/\(chunks.count) items=\(chunk.count)")
+          try await self.bulkUpsertGuestChecksCache(entries: chunk)
+          written += chunk.count
+          await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
+        } catch {
+          // Log and continue; still notify UI so it shows progress attempts
+          print("❌ [REFRESH] Upsert chunk \(idx+1) failed: \(error.localizedDescription) — continuing with next chunk")
+          await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
+        }
+      }
+    }
     // Merge delta aggregate with existing aggregate to avoid shrinking totals on subsequent refreshes
     let existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
     var finalAgg: [String:(sales: Double, tickets: Int, name: String)] = existingAgg

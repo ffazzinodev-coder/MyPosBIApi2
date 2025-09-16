@@ -209,23 +209,7 @@ struct HourlySalesChart: View {
                         .foregroundStyle(.blue)
                     }
                 }
-                .chartXAxis {
-                    AxisMarks { value in
-                        if let hourString = value.as(String.self) {
-                            // Only show labels for every 2 hours to reduce clutter
-                            let hourParts = hourString.components(separatedBy: ":")
-                            if let hourInt = Int(hourParts.first ?? ""), hourInt % 2 == 0 {
-                                AxisValueLabel {
-                                    Text(String(format: "%02d", hourInt))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        AxisGridLine()
-                        AxisTick()
-                    }
-                }
+                .chartXAxis(.hidden)
                 .chartYAxis {
                     AxisMarks(position: .leading) { value in
                         AxisValueLabel {
