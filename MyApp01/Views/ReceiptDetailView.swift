@@ -10,6 +10,7 @@ struct ReceiptDetailView: View {
     @State private var isLoading = true
     @State private var error: String?
     @State private var fontSize: CGFloat = 13
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
@@ -28,6 +29,7 @@ struct ReceiptDetailView: View {
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
                     Text(lines.joined(separator: "\n"))
                         .font(.system(size: fontSize, weight: .regular, design: .monospaced))
+                        .foregroundColor(receiptTextColor)
                         .multilineTextAlignment(.leading)
                         .textSelection(.enabled)
                         .lineLimit(nil)
@@ -35,23 +37,23 @@ struct ReceiptDetailView: View {
                         .padding(16)
                         .background(
                             ZStack {
-                                // Thermal paper color (slightly warm white)
-                                Color(white: 0.985)
+                                // Thermal paper color (adapts to color scheme)
+                                receiptBackgroundColor
                                 // Tear edges top & bottom
                                 VStack(spacing: 0) {
                                     ZigZag()
-                                        .fill(Color(white: 0.985))
+                                        .fill(receiptBackgroundColor)
                                         .frame(height: 10)
                                         .rotationEffect(.degrees(180))
                                     Spacer(minLength: 0)
                                     ZigZag()
-                                        .fill(Color(white: 0.985))
+                                        .fill(receiptBackgroundColor)
                                         .frame(height: 10)
                                 }
                             }
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 3)
+                        .shadow(color: receiptShadowColor, radius: 6, x: 0, y: 3)
                         .padding(16)
                 }
                 .background(Color(UIColor.systemGroupedBackground))
@@ -92,6 +94,46 @@ struct ReceiptDetailView: View {
             parts.append(String(rev[start..<end]))
         }
         return parts.map { String($0.reversed()) }.reversed().joined(separator: ".")
+    }
+    
+    // MARK: - Color Adaptation for Dark Mode
+    private var receiptBackgroundColor: Color {
+        switch colorScheme {
+        case .dark:
+            // In dark mode, use a dark paper color
+            return Color(white: 0.15)
+        case .light:
+            // In light mode, use the original warm white
+            return Color(white: 0.985)
+        @unknown default:
+            return Color(white: 0.985)
+        }
+    }
+    
+    private var receiptTextColor: Color {
+        switch colorScheme {
+        case .dark:
+            // In dark mode, use light text
+            return Color(white: 0.9)
+        case .light:
+            // In light mode, use dark text
+            return Color(white: 0.1)
+        @unknown default:
+            return Color(white: 0.1)
+        }
+    }
+    
+    private var receiptShadowColor: Color {
+        switch colorScheme {
+        case .dark:
+            // In dark mode, use a lighter shadow for visibility
+            return Color.white.opacity(0.05)
+        case .light:
+            // In light mode, use the original dark shadow
+            return Color.black.opacity(0.08)
+        @unknown default:
+            return Color.black.opacity(0.08)
+        }
     }
 }
 

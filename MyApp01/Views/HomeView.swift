@@ -38,11 +38,16 @@ struct HomeView: View {
     @State private var uiUpdatedEarly: Bool = false // Flag to track if UI was updated before DB write
     // Track current reload task to avoid overlapping updates
     @State private var reloadTask: Task<Void, Never>? = nil
+    // Navigation path for programmatic navigation
+    @State private var navigationPath = NavigationPath()
     // Navigation
-    private enum Route: Hashable { case locations }
+    private enum Route: Hashable { 
+        case locations
+        case tickets(code: String, name: String)
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             ScrollView {
                 VStack(spacing: 20) {
                     // Config selector / indicator
@@ -214,6 +219,13 @@ struct HomeView: View {
                                     .onTapGesture {
                                         if selectedLocCode == loc.code { selectedLocCode = nil } else { selectedLocCode = loc.code }
                                     }
+                                    .onLongPressGesture {
+                                        // Haptic feedback
+                                        let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
+                                        impactFeedback.impactOccurred()
+                                        // Long tap: navigate directly to tickets
+                                        navigationPath.append(Route.tickets(code: loc.code, name: loc.name))
+                                    }
                                     if index < filteredLocations.count - 1 {
                                         Divider().padding(.leading, 26)
                                     }
@@ -273,6 +285,12 @@ struct HomeView: View {
                 case .locations:
                     if let config = selectedConfiguration {
                         LocationsView(configurationId: config.id, date: selectedDate, initialLocations: topLocations)
+                    } else {
+                        Text("Seleziona una configurazione")
+                    }
+                case .tickets(let code, let name):
+                    if let config = selectedConfiguration {
+                        LocationTicketsView(configurationId: config.id, date: selectedDate, locRef: code, locationName: name)
                     } else {
                         Text("Seleziona una configurazione")
                     }
