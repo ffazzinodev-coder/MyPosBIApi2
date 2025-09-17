@@ -40,8 +40,10 @@ struct HomeView: View {
     @State private var reloadTask: Task<Void, Never>? = nil
     // Navigation path for programmatic navigation
     @State private var navigationPath = NavigationPath()
+    // Sheet state for full screen views
+    @State private var showingSalesByLocation = false
     // Navigation
-    private enum Route: Hashable { 
+    private     enum Route: Hashable {
         case locations
         case tickets(code: String, name: String)
     }
@@ -181,7 +183,9 @@ struct HomeView: View {
                     )
 
                     if !filteredLocations.isEmpty {
-                        NavigationLink(value: Route.locations) {
+                        Button(action: {
+                            showingSalesByLocation = true
+                        }) {
                             HStack {
                                 Text("Top Location").font(.headline)
                                 Spacer()
@@ -189,6 +193,7 @@ struct HomeView: View {
                             }
                             .padding(.top, 8)
                         }
+                        .buttonStyle(PlainButtonStyle())
                         let rowHeight: CGFloat = 50
                         let visibleRows = min(filteredLocations.count, 3)
                         ScrollView(.vertical, showsIndicators: true) {
@@ -315,6 +320,25 @@ struct HomeView: View {
             }
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Cerca location o codice")
             .sheet(isPresented: $showConfigPicker) { configurationPicker }
+            .fullScreenCover(isPresented: $showingSalesByLocation) {
+                if let config = selectedConfiguration {
+                    SalesByLocationView(
+                        selectedDate: selectedDate,
+                        configurationId: config.id,
+                        locationData: topLocations.map { loc in
+                            LocationSalesData(
+                                locRef: loc.code,
+                                name: loc.name,
+                                revenue: loc.revenue,
+                                orders: loc.orders
+                            )
+                        },
+                        totalRevenue: revenue,
+                        totalOrders: orders,
+                        locationCount: locationCount
+                    )
+                }
+            }
             .onChange(of: selectedLocCode) { _, newCode in
                 // Refetch hourly when location filter changes (keep other widgets reactive without reload)
                 guard let configId = selectedConfiguration?.id else { return }
