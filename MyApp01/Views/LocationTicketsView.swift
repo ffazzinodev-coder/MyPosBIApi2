@@ -11,10 +11,64 @@ struct LocationTicketsView: View {
     @State private var error: String?
     @State private var searchText: String = ""
     @State private var orderTypeNames: [Int: String] = [:]
+    @State private var selectedOrderTypes: Set<String> = []
 
     var body: some View {
-        List {
-            ForEach(filteredSorted) { t in
+        VStack(spacing: 0) {
+            // Order Type Filters
+            if !availableOrderTypes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        // "All" button
+                        Button(action: {
+                            selectedOrderTypes.removeAll()
+                        }) {
+                            Text("All")
+                                .font(.caption)
+                                .fontWeight(.medium)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selectedOrderTypes.isEmpty ? Color.accentColor : Color(.systemGray5))
+                                .foregroundColor(selectedOrderTypes.isEmpty ? .white : .primary)
+                                .cornerRadius(16)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        
+                        // Order type filter buttons
+                        ForEach(availableOrderTypes, id: \.self) { orderType in
+                            Button(action: {
+                                if selectedOrderTypes.contains(orderType) {
+                                    selectedOrderTypes.remove(orderType)
+                                } else {
+                                    selectedOrderTypes.insert(orderType)
+                                }
+                            }) {
+                                Text(orderType)
+                                    .font(.caption)
+                                    .fontWeight(.medium)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selectedOrderTypes.contains(orderType) ? Color.accentColor : Color(.systemGray5))
+                                    .foregroundColor(selectedOrderTypes.contains(orderType) ? .white : .primary)
+                                    .cornerRadius(16)
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                .background(Color(.systemBackground))
+                .overlay(
+                    Rectangle()
+                        .frame(height: 0.5)
+                        .foregroundColor(Color(.separator)),
+                    alignment: .bottom
+                )
+            }
+            
+            List {
+                ForEach(filteredSorted) { t in
                 NavigationLink(destination: ReceiptDetailView(configurationId: configurationId, date: date, locRef: locRef, ticket: t)) {
                 HStack(alignment: .center, spacing: 8) {
                     // Left: check number formatted
@@ -48,22 +102,47 @@ struct LocationTicketsView: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                 }
             }
-            if isLoading { ProgressView().frame(maxWidth: .infinity, alignment: .center) }
-            if let error { Text(error).foregroundColor(.red) }
+                if isLoading { ProgressView().frame(maxWidth: .infinity, alignment: .center) }
+                if let error { Text(error).foregroundColor(.red) }
+            }
         }
         .navigationTitle(locationName)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Cerca per ID")
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Cerca per ID")
         .task { await load() }
     }
 
+    // Get available order types from current tickets
+    private var availableOrderTypes: [String] {
+        let orderTypes: [String] = tickets.compactMap { ticket in
+            guard let otNum = ticket.otNum else { return nil }
+            return orderTypeNames[otNum] ?? "OT \(otNum)"
+        }
+        return Array(Set(orderTypes)).sorted()
+    }
+    
     private var filtered: [TicketSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if q.isEmpty { return tickets }
-        return tickets.filter {
-            String($0.guestCheckId).contains(q) ||
-            ($0.chkNum != nil && String($0.chkNum!).contains(q))
+        var filtered = tickets
+        
+        // Apply search filter
+        if !q.isEmpty {
+            filtered = filtered.filter {
+                String($0.guestCheckId).contains(q) ||
+                ($0.chkNum != nil && String($0.chkNum!).contains(q))
+            }
         }
+        
+        // Apply order type filter
+        if !selectedOrderTypes.isEmpty {
+            filtered = filtered.filter { ticket in
+                guard let otNum = ticket.otNum else { return false }
+                let orderTypeName = orderTypeNames[otNum] ?? "OT \(otNum)"
+                return selectedOrderTypes.contains(orderTypeName)
+            }
+        }
+        
+        return filtered
     }
 
     private var filteredSorted: [TicketSummary] {

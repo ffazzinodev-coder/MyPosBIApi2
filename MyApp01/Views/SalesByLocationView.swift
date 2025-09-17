@@ -13,6 +13,8 @@ struct LocationSalesData: Identifiable, Hashable {
 struct SalesByLocationView: View {
     let selectedDate: Date
     let configurationId: String
+    let configurationName: String
+    let orgIdentifier: String
     let locationData: [LocationSalesData]
     let totalRevenue: Double
     let totalOrders: Int
@@ -80,7 +82,7 @@ struct SalesByLocationView: View {
                     .padding(.bottom, 20)
                 }
             }
-            .navigationTitle("Sales by Location")
+            .navigationTitle("\(configurationName) (\(orgIdentifier))")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -356,6 +358,8 @@ struct SalesLocationRow: View {
     SalesByLocationView(
         selectedDate: Date(),
         configurationId: "test",
+        configurationName: "BKRI",
+        orgIdentifier: "QSR",
         locationData: [
             LocationSalesData(locRef: "33004", name: "OBK Torino Area 12", revenue: 17400, orders: 150),
             LocationSalesData(locRef: "33248", name: "OBK Olgiate Comasco", revenue: 15800, orders: 120),

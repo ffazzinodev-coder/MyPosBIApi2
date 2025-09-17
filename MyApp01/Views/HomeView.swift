@@ -325,6 +325,8 @@ struct HomeView: View {
                     SalesByLocationView(
                         selectedDate: selectedDate,
                         configurationId: config.id,
+                        configurationName: config.configuration_name,
+                        orgIdentifier: config.org_identifier,
                         locationData: topLocations.map { loc in
                             LocationSalesData(
                                 locRef: loc.code,
