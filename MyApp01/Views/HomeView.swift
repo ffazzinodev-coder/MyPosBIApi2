@@ -54,7 +54,13 @@ struct HomeView: View {
                     if let config = selectedConfiguration {
                         VStack(spacing: 8) {
                             HStack(spacing: 10) {
-                                Image(systemName: "gearshape.fill").foregroundColor(.secondary)
+                                Button {
+                                    Task { await presentConfigurationPicker() }
+                                } label: {
+                                    Image(systemName: "gearshape.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .disabled(isRefreshing)
                                 
                                 // Compact configuration info - just org identifier
                                 Text(config.org_identifier)
@@ -63,12 +69,6 @@ struct HomeView: View {
                                     .monospaced()
                                 
                                 Spacer()
-                                
-                                Button("Cambia") {
-                                    Task { await presentConfigurationPicker() }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .disabled(isRefreshing)
                                 
                                 Button {
                                     Task { await manualRefresh() }
