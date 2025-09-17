@@ -99,6 +99,11 @@ final class RefreshService {
       }
     }
     
+    // Notify UI: processing Oracle results
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__PROCESSING__", name: "Elaborazione dati...", sales: 0, tickets: 0))
+    }
+    
     // Process results sequentially to avoid concurrency issues
     for (lr, result) in results {
       switch result {
@@ -123,16 +128,24 @@ final class RefreshService {
       }
     }
 
-    // Notify UI: moving to DB write phase
-    await MainActor.run {
-      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__DB_WRITE__", name: "DB_WRITE", sales: 0, tickets: 0))
-    }
-
     // Phase 2: persist to Supabase after all Oracle calls complete
     // Build upserts by merging with existing cache only for locations that changed
     let changedLocs = Array(Set(oracleResults.map { $0.locRef }))
+    
+    // Notify UI: loading existing cache (this can be slow)
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__LOADING_CACHE__", name: "Caricamento cache esistente...", sales: 0, tickets: 0))
+    }
+    
     var existingMap = try await self.loadExistingChecksMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: changedLocs)
     var allUpserts: [CacheInsert] = []
+    var finalAggregateForUI: [String:(sales: Double, tickets: Int, name: String)] = [:]
+    
+    // Notify UI: merging data
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__MERGING__", name: "Unione dati esistenti...", sales: 0, tickets: 0))
+    }
+    
     for item in oracleResults {
       var existing = existingMap[item.locRef] ?? []
       // Safety net: if batch read missed this locRef, try single-read before overwriting
@@ -148,6 +161,13 @@ final class RefreshService {
       var merged = existing + newOnes
       // Remove any zero-amount checks that might be in the previous cache
       merged.removeAll { $0.chkTtl <= 0 }
+      
+      // Calculate complete totals for this location (existing + new)
+      let validMerged = merged.filter { $0.cancelFlag == false }
+      let totalSales = validMerged.reduce(0.0) { $0 + $1.chkTtl }
+      let totalTickets = validMerged.count
+      finalAggregateForUI[item.locRef] = (sales: totalSales, tickets: totalTickets, name: item.name)
+      
       // Skip writing empty JSON to reduce DB churn and size
       if merged.isEmpty { continue }
       allUpserts.append(CacheInsert(
@@ -168,6 +188,34 @@ final class RefreshService {
         updated_at: Self.nowISO8601(),
         configuration_id: cfg.id.uuidString
       ))
+    }
+    
+    // Merge with existing aggregate for locations that weren't changed
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__FINALIZING__", name: "Finalizzazione aggregati...", sales: 0, tickets: 0))
+    }
+    
+    let existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
+    var completeAggregate = existingAgg
+    for (k, v) in finalAggregateForUI {
+      completeAggregate[k] = v
+    }
+    
+    // 🆕 EARLY UI UPDATE: Send complete data to UI before DB write
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__UI_UPDATE__", name: "UI_UPDATE", sales: 0, tickets: 0))
+    }
+    
+    // Send individual location data to update UI immediately
+    for (locRef, data) in completeAggregate {
+      await MainActor.run {
+        progress?(locRefs.count, locRefs.count, LocationProgress(locRef: locRef, name: data.name, sales: data.sales, tickets: data.tickets))
+      }
+    }
+    
+    // Notify UI: moving to DB write phase
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__DB_WRITE__", name: "DB_WRITE", sales: 0, tickets: 0))
     }
     if !allUpserts.isEmpty {
       // Mark UI that DB write phase is starting (already sent an initial sentinel above, keep it)
@@ -190,18 +238,8 @@ final class RefreshService {
         }
       }
     }
-    // Merge delta aggregate with existing aggregate to avoid shrinking totals on subsequent refreshes
-    let existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
-    var finalAgg: [String:(sales: Double, tickets: Int, name: String)] = existingAgg
-    for (k, v) in aggregate {
-      if let prev = finalAgg[k] {
-        finalAgg[k] = (sales: prev.sales + v.sales, tickets: prev.tickets + v.tickets, name: v.name.isEmpty ? prev.name : v.name)
-      } else {
-        finalAgg[k] = v
-      }
-    }
-    // Save final aggregate once
-    try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: finalAgg)
+    // Save final aggregate once (using the complete aggregate we already calculated)
+    try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: completeAggregate)
     print("✅ [REFRESH] Completed manual refresh. Locations=\(locRefs.count) aggregates=\(aggregate.count)")
   }
 

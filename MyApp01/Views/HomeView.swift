@@ -35,6 +35,7 @@ struct HomeView: View {
     @State private var dbChunkLabel: String? = nil
     // Transient in-memory live data during refresh (not persisted on device)
     @State private var liveByLoc: [String:(name: String, revenue: Double, orders: Int)] = [:]
+    @State private var uiUpdatedEarly: Bool = false // Flag to track if UI was updated before DB write
     // Track current reload task to avoid overlapping updates
     @State private var reloadTask: Task<Void, Never>? = nil
     // Navigation
@@ -102,20 +103,28 @@ struct HomeView: View {
                                                         .foregroundColor(.secondary)
                                                 }
                                             }
-                                        } else if isPreloading || refreshDone == 0 {
-                                            HStack(spacing: 8) {
-                                                ProgressView().scaleEffect(0.8)
-                                                if refreshTotal > 0 {
-                                                    Text("Preparazione (0/\(refreshTotal))…")
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                } else {
-                                                    Text("Preparazione…")
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                }
-                                            }
-                                        } else {
+                            } else if isPreloading || refreshDone == 0 {
+                                HStack(spacing: 8) {
+                                    ProgressView().scaleEffect(0.8)
+                                    if refreshTotal > 0 {
+                                        Text("Preparazione (0/\(refreshTotal))…")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    } else {
+                                        Text("Preparazione…")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            } else if let lbl = dbChunkLabel, !lbl.isEmpty && !isWritingDB {
+                                // Show processing messages (not DB write)
+                                HStack(spacing: 8) {
+                                    ProgressView().scaleEffect(0.8)
+                                    Text(lbl)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            } else {
                                             ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
                                                 .progressViewStyle(.linear)
                                                 .tint(.accentColor)
@@ -157,7 +166,7 @@ struct HomeView: View {
                         }
                     }
 
-                    DateControlsView(date: $selectedDate)
+                    DateControlsView(date: $selectedDate, isWritingDB: isWritingDB)
                     KPIGrid(
                         revenue: displayedRevenue,
                         orders: displayedOrders,
@@ -249,7 +258,8 @@ struct HomeView: View {
             }
             .refreshable {
                 // Avoid overlapping loads that SwiftUI may cancel
-                if !isLoading && !isRefreshing {
+                // Also block during DB write phase
+                if !isLoading && !isRefreshing && !isWritingDB {
                     reloadTask?.cancel()
                     reloadTask = Task { await reloadData() }
                     // Await the task to keep pull-to-refresh spinner consistent
@@ -308,12 +318,14 @@ struct HomeView: View {
 // MARK: - Date Controls
 private struct DateControlsView: View {
     @Binding var date: Date
+    let isWritingDB: Bool
     @State private var showPicker: Bool = false
     @State private var draftDate: Date = Date()
 
     var body: some View {
         HStack(spacing: 10) {
             CircleIconButton(systemName: "chevron.left", size: 28) { shiftDate(by: -1) }
+                .disabled(isWritingDB)
 
             Button {
                 draftDate = date
@@ -324,6 +336,7 @@ private struct DateControlsView: View {
                     .monospacedDigit()
                     .foregroundColor(.primary)
             }
+            .disabled(isWritingDB)
             .sheet(isPresented: $showPicker) {
                 NavigationStack {
                     VStack {
@@ -353,12 +366,12 @@ private struct DateControlsView: View {
             }
 
             CircleIconButton(systemName: "chevron.right", size: 28) { shiftDate(by: 1) }
-                .disabled(Calendar.current.isDateInToday(date))
+                .disabled(Calendar.current.isDateInToday(date) || isWritingDB)
 
             Spacer(minLength: 8)
 
-            QuickButton(title: "Today", isActive: Calendar.current.isDateInToday(date)) { date = Date() }
-            QuickButton(title: "Yesterday", isActive: Calendar.current.isDateInYesterday(date)) { date = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? date }
+            QuickButton(title: "Today", isActive: Calendar.current.isDateInToday(date), disabled: isWritingDB) { date = Date() }
+            QuickButton(title: "Yesterday", isActive: Calendar.current.isDateInYesterday(date), disabled: isWritingDB) { date = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? date }
         }
     }
 
@@ -395,6 +408,7 @@ private struct CircleIconButton: View {
 private struct QuickButton: View {
     let title: String
     var isActive: Bool = false
+    var disabled: Bool = false
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -411,9 +425,10 @@ private struct QuickButton: View {
                     Capsule(style: .circular)
                         .stroke(isActive ? Color.accentColor : Color.clear, lineWidth: 1)
                 )
-                .foregroundColor(isActive ? Color.accentColor : Color.primary)
+                .foregroundColor(disabled ? Color.secondary : (isActive ? Color.accentColor : Color.primary))
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
     }
 }
 
@@ -598,6 +613,29 @@ extension HomeView {
             #if DEBUG
             print("[Home] Load error: \(error.localizedDescription)")
             #endif
+        }
+    }
+    
+    private func refreshHourlyData() async {
+        guard let config = selectedConfiguration else { return }
+        do {
+            // Refresh both hourly data and weekly series since they read from Supabase
+            async let hourlyTask = TicketService.shared.fetchHourlySales(date: selectedDate, configurationId: config.id, locRef: selectedLocCode)
+            async let weeklyTask = DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: config.id)
+            
+            let (hp, series) = try await (hourlyTask, weeklyTask)
+            hourlyPoints = hp
+            weeklyAll = series.all
+            weeklyByLoc = series.byLocation
+            
+            #if DEBUG
+            print("[Home] Hourly and weekly data refreshed after DB write completion")
+            #endif
+        } catch {
+            #if DEBUG
+            print("[Home] Post-refresh data update failed: \(error.localizedDescription)")
+            #endif
+            hourlyPoints = (0...23).map { .init(hour: $0, revenue: 0) }
         }
     }
 }
@@ -1005,41 +1043,78 @@ extension HomeView {
         refreshDone = 0
         refreshTotal = 0
         liveByLoc = [:]
+        uiUpdatedEarly = false
         loadError = nil
-        defer { isRefreshing = false; isPreloading = false; isWritingDB = false }
+        defer { isRefreshing = false; isPreloading = false; isWritingDB = false; uiUpdatedEarly = false }
         do {
             try await RefreshService.shared.refresh(
                 date: selectedDate,
                 userId: uid,
                 configurationId: config.id
             ) { done, total, progress in
-                // Update progress bar
-                if let p = progress, p.locRef.hasPrefix("__DB_WRITE") {
-                    isWritingDB = true
-                    isPreloading = false
-                    // Show human-friendly chunk progress label (stored in LocationProgress.name)
-                    dbChunkLabel = p.name.isEmpty ? nil : p.name
-                    refreshDone = done
-                    refreshTotal = total
-                    return
+                // Handle processing phases
+                if let p = progress {
+                    if p.locRef == "__PROCESSING__" {
+                        isPreloading = false
+                        // Show processing message
+                        dbChunkLabel = p.name
+                        return
+                    } else if p.locRef == "__LOADING_CACHE__" {
+                        // Show cache loading message
+                        dbChunkLabel = p.name
+                        return
+                    } else if p.locRef == "__MERGING__" {
+                        // Show merging message
+                        dbChunkLabel = p.name
+                        return
+                    } else if p.locRef == "__FINALIZING__" {
+                        // Show finalizing message
+                        dbChunkLabel = p.name
+                        return
+                    } else if p.locRef == "__UI_UPDATE__" {
+                        uiUpdatedEarly = true
+                        liveByLoc = [:] // Clear to prepare for new complete data
+                        dbChunkLabel = nil // Clear processing messages
+                        return
+                    } else if p.locRef.hasPrefix("__DB_WRITE") {
+                        isWritingDB = true
+                        isPreloading = false
+                        // Show human-friendly chunk progress label (stored in LocationProgress.name)
+                        dbChunkLabel = p.name.isEmpty ? nil : p.name
+                        refreshDone = done
+                        refreshTotal = total
+                        return
+                    }
                 }
+                
                 refreshDone = done
                 refreshTotal = total
                 if done > 0 || progress != nil { isPreloading = false }
-                // If we received a location KPI snapshot, update in-memory aggregates for immediate UI
-                if let p = progress, !p.locRef.hasPrefix("__DB_WRITE") {
+                
+                // Handle individual location data updates
+                if let p = progress, !p.locRef.hasPrefix("__DB_WRITE") && !p.locRef.hasPrefix("__UI_UPDATE") {
                     liveByLoc[p.locRef] = (name: p.name, revenue: p.sales, orders: p.tickets)
-                    // Update visible KPIs from live data
-                    let totals = liveByLoc.values.reduce((rev: 0.0, ord: 0)) { acc, v in (acc.rev + v.revenue, acc.ord + v.orders) }
-                    revenue = totals.rev
-                    orders = totals.ord
-                    locationCount = liveByLoc.count
-                    locationNonZeroCount = liveByLoc.values.filter { $0.orders > 0 }.count
-                    topLocations = liveByLoc.map { (code, v) in TopLocation(code: code, name: v.name, revenue: v.revenue, orders: v.orders) }
-                        .sorted(by: { $0.revenue > $1.revenue })
+                    
+                    // Update visible KPIs with complete data (only if we're in early update phase)
+                    if uiUpdatedEarly {
+                        let totals = liveByLoc.values.reduce((rev: 0.0, ord: 0)) { acc, v in (acc.rev + v.revenue, acc.ord + v.orders) }
+                        revenue = totals.rev
+                        orders = totals.ord
+                        locationCount = liveByLoc.count
+                        locationNonZeroCount = liveByLoc.values.filter { $0.orders > 0 }.count
+                        topLocations = liveByLoc.map { (code, v) in TopLocation(code: code, name: v.name, revenue: v.revenue, orders: v.orders) }
+                            .sorted(by: { $0.revenue > $1.revenue })
+                    }
                 }
             }
-            await reloadData()
+            // Only reload data from Supabase if we didn't update UI early
+            if !uiUpdatedEarly {
+                await reloadData()
+            } else {
+                // If we updated UI early, we still need to refresh hourly data from Supabase
+                // since it wasn't included in the early update
+                await refreshHourlyData()
+            }
         } catch {
             loadError = error.localizedDescription
         }
