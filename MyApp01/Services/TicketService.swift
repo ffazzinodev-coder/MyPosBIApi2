@@ -159,52 +159,6 @@ final class TicketService {
         return points
     }
 
-    /// Sum sales up to a given time-of-day (hour, minute) for a date.
-    /// Used for partial-day comparisons (e.g., today at current time) against yesterday and -7d.
-    func fetchPartialRevenue(date: Date, configurationId: String, upToHour: Int, upToMinute: Int, locRef: String? = nil) async throws -> Double {
-        struct Row: Decodable { let guest_checks: [TicketSummary] }
-        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
-        let day = df.string(from: date)
-        var req = client
-            .from("daily_sales_cache_getguestchecks")
-            .select("guest_checks")
-            .eq("configuration_id", value: configurationId)
-            .eq("bus_dt", value: day)
-        if let locRef, !locRef.isEmpty {
-            req = req.eq("loc_ref", value: locRef)
-        }
-        let rows: [Row] = try await req.execute().value
-
-        func parseHM(_ s: String?) -> (h: Int, m: Int)? {
-            guard let s, !s.isEmpty else { return nil }
-            // Try common HH:mm:ss
-            let comps = s.split(separator: ":")
-            if comps.count >= 2, let h = Int(comps[0]), let m = Int(comps[1]) { return (h, m) }
-            // Try last 8 chars HH:mm:ss
-            let tail = String(s.suffix(8))
-            let comps2 = tail.split(separator: ":")
-            if comps2.count >= 2, let h = Int(comps2[0]), let m = Int(comps2[1]) { return (h, m) }
-            // Try after 'T'
-            if let t = s.firstIndex(of: "T") {
-                let after = s[t...]
-                let parts = after.split(separator: ":")
-                if parts.count >= 2, let h = Int(parts[0].dropFirst()), let m = Int(parts[1]) { return (h, m) }
-            }
-            return nil
-        }
-
-        let cutoff = upToHour * 60 + upToMinute
-        var sum: Double = 0
-        for row in rows {
-            for t in row.guest_checks where t.cancelFlag == false {
-                if let hm = parseHM(t.clsdLcl) {
-                    let mins = hm.h * 60 + hm.m
-                    if mins <= cutoff { sum += t.chkTtl }
-                }
-            }
-        }
-        return sum
-    }
 
     /// Full-day revenue for a date, optionally for a single location.
     func fetchFullDayRevenue(date: Date, configurationId: String, locRef: String? = nil) async throws -> Double {

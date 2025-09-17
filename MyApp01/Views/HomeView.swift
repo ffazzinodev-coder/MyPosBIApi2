@@ -18,8 +18,6 @@ struct HomeView: View {
     @State private var weeklyAll: [DailyPoint] = []
     @State private var weeklyByLoc: [String: [DailyPoint]] = [:]
     @State private var hourlyPoints: [TicketService.HourlyPoint] = []
-    @State private var pctVsYesterday: Double? = nil
-    @State private var pctVsWeek: Double? = nil
     @State private var locationCount: Int = 0            // total locations for day
     @State private var locationNonZeroCount: Int = 0     // locations with orders > 0
     @State private var selectedLocCode: String? = nil
@@ -46,89 +44,90 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    // Config selector / indicator (with brand banner)
+                    // Config selector / indicator
                     if let config = selectedConfiguration {
-                        ZStack {
-                            // Centered brand overlay
-                            brandBanner(for: config)
-                                .frame(height: 16)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                                .allowsHitTesting(false)
-
-                            // Main content
+                        VStack(spacing: 8) {
                             HStack(spacing: 10) {
                                 Image(systemName: "gearshape.fill").foregroundColor(.secondary)
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(config.configuration_name)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(config.org_identifier)
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                        .textCase(.uppercase)
-                                        .monospaced()
-                                    if isRefreshing {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            if isWritingDB {
-                                                // When DB write is in progress show linear progress and chunk label if available
-                                                if refreshTotal > 0 {
-                                                    VStack(alignment: .leading, spacing: 6) {
-                                                        ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
-                                                            .progressViewStyle(.linear)
-                                                            .tint(.accentColor)
-                                                        HStack(spacing: 8) {
-                                                            Text("Scrittura DB")
-                                                                .font(.caption2)
-                                                                .foregroundColor(.secondary)
-                                                            if let lbl = dbChunkLabel { Text(lbl).font(.caption2).foregroundColor(.secondary).monospaced() }
-                                                            Spacer()
-                                                            Text("\(refreshDone)/\(refreshTotal)")
-                                                                .font(.caption2)
-                                                                .foregroundColor(.secondary)
-                                                                .monospaced()
-                                                        }
-                                                    }
-                                                } else {
-                                                    HStack(spacing: 8) {
-                                                        ProgressView().scaleEffect(0.8)
-                                                        Text("Writing to database…")
-                                                            .font(.caption2)
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                }
-                                            } else if isPreloading || refreshDone == 0 {
-                                                HStack(spacing: 8) {
-                                                    ProgressView().scaleEffect(0.8)
-                                                    if refreshTotal > 0 {
-                                                        Text("Preparazione (0/\(refreshTotal))…")
-                                                            .font(.caption2)
-                                                            .foregroundColor(.secondary)
-                                                    } else {
-                                                        Text("Preparazione…")
-                                                            .font(.caption2)
-                                                            .foregroundColor(.secondary)
-                                                    }
-                                                }
-                                            } else {
-                                                ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
-                                                    .progressViewStyle(.linear)
-                                                    .tint(.accentColor)
-                                                Text("Aggiornamento: \(refreshDone)/\(refreshTotal) • Rimasti: \(max(refreshTotal - refreshDone, 0))")
-                                                    .font(.caption2)
-                                                    .foregroundColor(.secondary)
-                                            }
-                                        }
-                                        .transition(.opacity)
-                                    }
-                                }
+                                
+                                // Compact configuration info - just org identifier
+                                Text(config.org_identifier)
+                                    .font(.subheadline.weight(.semibold))
+                                    .textCase(.uppercase)
+                                    .monospaced()
+                                
                                 Spacer()
+                                
                                 Button("Cambia") {
                                     Task { await presentConfigurationPicker() }
                                 }
                                 .font(.caption.weight(.semibold))
                                 .disabled(isRefreshing)
+                                
+                                Button {
+                                    Task { await manualRefresh() }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise.circle")
+                                }
+                                .disabled(isLoading || isRefreshing)
                             }
-                            .padding(12)
+                            
+                            // Progress indicators below the main line
+                            if isRefreshing {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        if isWritingDB {
+                                            // When DB write is in progress show linear progress and chunk label if available
+                                            if refreshTotal > 0 {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
+                                                        .progressViewStyle(.linear)
+                                                        .tint(.accentColor)
+                                                    HStack(spacing: 8) {
+                                                        Text("Scrittura DB")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                        if let lbl = dbChunkLabel { Text(lbl).font(.caption2).foregroundColor(.secondary).monospaced() }
+                                                        Spacer()
+                                                        Text("\(refreshDone)/\(refreshTotal)")
+                                                            .font(.caption2)
+                                                            .foregroundColor(.secondary)
+                                                            .monospaced()
+                                                    }
+                                                }
+                                            } else {
+                                                HStack(spacing: 8) {
+                                                    ProgressView().scaleEffect(0.8)
+                                                    Text("Writing to database…")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                        } else if isPreloading || refreshDone == 0 {
+                                            HStack(spacing: 8) {
+                                                ProgressView().scaleEffect(0.8)
+                                                if refreshTotal > 0 {
+                                                    Text("Preparazione (0/\(refreshTotal))…")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                } else {
+                                                    Text("Preparazione…")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                        } else {
+                                            ProgressView(value: refreshTotal > 0 ? Double(refreshDone) / Double(refreshTotal) : 0)
+                                                .progressViewStyle(.linear)
+                                                .tint(.accentColor)
+                                            Text("Aggiornamento: \(refreshDone)/\(refreshTotal) • Rimasti: \(max(refreshTotal - refreshDone, 0))")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    .transition(.opacity)
+                            }
                         }
+                        .padding(12)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.secondary.opacity(0.08)))
                     } else {
                         if isLoadingConfigs {
@@ -164,9 +163,7 @@ struct HomeView: View {
                         orders: displayedOrders,
                         averageCheck: displayedOrders > 0 ? displayedRevenue / Double(displayedOrders) : 0,
                         locationCount: locationCount,
-                        locationNonZeroCount: locationNonZeroCount,
-                        pctVsYesterday: pctVsYesterday,
-                        pctVsWeek: pctVsWeek
+                        locationNonZeroCount: locationNonZeroCount
                     )
 
                     if !filteredLocations.isEmpty {
@@ -281,14 +278,6 @@ struct HomeView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await manualRefresh() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise.circle")
-                    }
-                    .disabled(isLoading || isRefreshing)
-                }
             }
             .task { await ensureConfigurationAndLoad() }
             .onChange(of: selectedDate) { _, _ in
@@ -305,8 +294,6 @@ struct HomeView: View {
                     do {
                         let hp = try await TicketService.shared.fetchHourlySales(date: selectedDate, configurationId: configId, locRef: newCode)
                         hourlyPoints = hp
-                        // Recompute comparison KPIs for the selected location
-                        await computeComparisonKPIs(configId: configId)
                     } catch {
                         #if DEBUG
                         print("[Home] Hourly refetch failed: \(error.localizedDescription)")
@@ -366,6 +353,7 @@ private struct DateControlsView: View {
             }
 
             CircleIconButton(systemName: "chevron.right", size: 28) { shiftDate(by: 1) }
+                .disabled(Calendar.current.isDateInToday(date))
 
             Spacer(minLength: 8)
 
@@ -435,26 +423,18 @@ private struct KPIGrid: View {
     let averageCheck: Double
     let locationCount: Int
     let locationNonZeroCount: Int
-    let pctVsYesterday: Double?
-    let pctVsWeek: Double?
 
     var body: some View {
         // Adaptive per migliore leggibilità e allineamento su vari dispositivi
         let columns = [GridItem(.adaptive(minimum: 130), spacing: 12, alignment: .top)]
         LazyVGrid(columns: columns, spacing: 12) {
-            KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green, trailingPercents: trailing)
+            KPI(title: "Revenue", value: revenue.formatted(.currency(code: "EUR")), icon: "eurosign.circle.fill", color: .green)
             KPI(title: "order", value: orders.formatted(.number.grouping(.automatic)), icon: "cart.fill", color: .blue)
             KPI(title: "Average check", value: averageCheck.formatted(.currency(code: "EUR")), icon: "banknote.fill", color: .purple)
             KPI(title: "Locations", value: locationNonZeroCount.formatted(.number.grouping(.automatic)), icon: "testtube.2", color: .orange)
         }
     }
 
-    private var trailing: [TrailingPercent] {
-        var items: [TrailingPercent] = []
-        if let p = pctVsYesterday { items.append(TrailingPercent(label: "vs d-1", value: p)) }
-        if let p = pctVsWeek { items.append(TrailingPercent(label: "vs -7d", value: p)) }
-        return items
-    }
 }
 
 private struct TrailingPercent: Identifiable { let id = UUID(); let label: String; let value: Double }
@@ -594,8 +574,6 @@ extension HomeView {
             #if DEBUG
             print("[Home] KPI revenue=\(revenue) orders=\(orders) avg=\(orders > 0 ? revenue/Double(orders) : 0)")
             #endif
-            // Compute comparison KPIs
-            await computeComparisonKPIs(configId: configId)
         } catch {
             // Treat various cancellation forms without clearing UI
             let nsErr = error as NSError
@@ -708,40 +686,6 @@ extension HomeView {
         UserDefaults.standard.string(forKey: key(for: userId))
     }
 
-    // MARK: - Brand banner
-    private func brandBanner(for cfg: BiapiConfiguration) -> some View {
-        let orgKey = cfg.org_identifier.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let nameKey = cfg.configuration_name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        var imageName: String?
-        var label: String
-        switch true {
-        case orgKey == "BKRI" || orgKey == "QSR" || nameKey.contains("BURGER") || nameKey.contains("BK"):
-            imageName = "banner_bk"
-            label = "Burger King"
-        case ["OTA","OTAKUS","O'OTACOS","OTACOS","OTK","OTAKO"].contains(orgKey) || nameKey.contains("OTACOS"):
-            imageName = "banner_otacos"
-            label = "O' Tacos"
-        default:
-            imageName = nil
-            label = orgKey
-        }
-        return Group {
-            if let imageName, UIImage(named: imageName) != nil {
-                Image(imageName)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 18)
-                    .transition(.opacity)
-            } else {
-                Text(label)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.06), lineWidth: 1))
-            }
-        }
-    }
 }
 
 // MARK: - Trend Card
@@ -824,18 +768,12 @@ private struct WeeklyTrendCard: View {
                     }
             }
         }
-        .chartXScale(domain: (-0.5) ... (Double(max(items.count - 1, 0)) + 0.5))
+        .chartXScale(domain: 0 ... 6)
         .chartYScale(domain: 0...yTop)
         .chartXAxis {
-            AxisMarks(values: items.map { $0.offset }) { value in
-                AxisGridLine().foregroundStyle(Color.clear)
+            AxisMarks(values: Array(0...6)) { value in
+                AxisGridLine()
                 AxisTick()
-                AxisValueLabel(centered: true) {
-                    if let idx = value.as(Int.self), idx >= 0, idx < sorted.count {
-                        Text(shortWeekdayEN(sorted[idx].date))
-                    }
-                }
-                .font(.caption2)
             }
         }
         .chartYAxis(.hidden)
@@ -870,7 +808,9 @@ private struct WeeklyTrendCard: View {
     }
     private func shortWeekdayEN(_ date: Date) -> String {
         let fmt = DateFormatter(); fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "E"; fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        return fmt.string(from: date).lowercased()
+        let day = fmt.string(from: date).lowercased()
+        // Return only first letter to save space
+        return String(day.prefix(1))
     }
 
     private func formatEuroAbbrev(_ value: Double) -> String {
@@ -1107,40 +1047,6 @@ extension HomeView {
         liveByLoc.removeAll(keepingCapacity: false)
     }
 
-    private func computeComparisonKPIs(configId: String) async {
-        let cal = Calendar.current
-        let isToday = cal.isDateInToday(selectedDate)
-        let now = Date()
-        let comps = cal.dateComponents([.hour, .minute], from: now)
-        let hour = comps.hour ?? 0
-        let minute = comps.minute ?? 0
-        do {
-            let baseDate = selectedDate
-            let yDate = cal.date(byAdding: .day, value: -1, to: baseDate) ?? baseDate
-            let wDate = cal.date(byAdding: .day, value: -7, to: baseDate) ?? baseDate
-            let loc = selectedLocCode
-            let current: Double
-            if isToday {
-                current = try await TicketService.shared.fetchPartialRevenue(date: baseDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
-            } else {
-                current = try await TicketService.shared.fetchFullDayRevenue(date: baseDate, configurationId: configId, locRef: loc)
-            }
-            let denY: Double = isToday
-                ? try await TicketService.shared.fetchPartialRevenue(date: yDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
-                : try await TicketService.shared.fetchFullDayRevenue(date: yDate, configurationId: configId, locRef: loc)
-            let denW: Double = isToday
-                ? try await TicketService.shared.fetchPartialRevenue(date: wDate, configurationId: configId, upToHour: hour, upToMinute: minute, locRef: loc)
-                : try await TicketService.shared.fetchFullDayRevenue(date: wDate, configurationId: configId, locRef: loc)
-            pctVsYesterday = denY > 0 ? (current / denY - 1.0) : nil
-            pctVsWeek = denW > 0 ? (current / denW - 1.0) : nil
-        } catch {
-            #if DEBUG
-            print("[Home] computeComparisonKPIs failed: \(error.localizedDescription)")
-            #endif
-            pctVsYesterday = nil
-            pctVsWeek = nil
-        }
-    }
 
     private func ensureConfigurationAndLoad() async {
         if userId == nil {
