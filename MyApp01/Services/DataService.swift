@@ -46,27 +46,17 @@ final class DataService {
         #endif
     }
 
-    func fetchWeeklySeries(endingAt endDate: Date, configurationId: String, userId: UUID) async throws -> WeeklySeries {
+    func fetchWeeklySeries(endingAt endDate: Date, configurationId: String) async throws -> WeeklySeries {
         let dates = Self.lastSevenDates(endingAt: endDate)
         #if DEBUG
         let fmt = Self.formatter; print("[DataService] fetchWeeklySeries range=\(fmt.string(from: dates.first!))..\(fmt.string(from: dates.last!)) config=\(configurationId.prefix(8)))")
         #endif
-        
-        // CONTROLLO FLAG: Device Memory vs Supabase
-        let useDeviceMemory = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userId)
-        
-        if useDeviceMemory {
-            // Leggi da memoria del device
-            return try await fetchWeeklyFromDeviceMemory(dates: dates, configurationId: configurationId)
-        } else {
-            // Leggi da Supabase (codice esistente)
-            #if canImport(Supabase)
-            return try await fetchWeeklyFromSupabase(dates: dates, configurationId: configurationId)
-            #else
-            let zeros = dates.map { DailyPoint(date: $0, revenue: 0) }
-            return WeeklySeries(all: zeros, byLocation: [:])
-            #endif
-        }
+        #if canImport(Supabase)
+        return try await fetchWeeklyFromSupabase(dates: dates, configurationId: configurationId)
+        #else
+        let zeros = dates.map { DailyPoint(date: $0, revenue: 0) }
+        return WeeklySeries(all: zeros, byLocation: [:])
+        #endif
     }
 
     // MARK: - Helpers
@@ -120,141 +110,76 @@ extension DataService {
     private var client: SupabaseClient { SupabaseManager.shared.client }
 
     fileprivate func fetchFromSupabase(date: String, userId: String, configurationId: String) async throws -> SalesData {
-        // CONTROLLO FLAG: Device Memory vs Supabase
-        guard let userUUID = UUID(uuidString: userId) else {
-            throw NSError(domain: "DataService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid user ID"])
-        }
-        
-        let useDeviceMemory = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userUUID)
-        
-        if useDeviceMemory {
-            // Leggi da memoria del device
-            return try await fetchFromDeviceMemory(date: date, configurationId: configurationId)
-        } else {
-            // Leggi da Supabase (codice esistente)
-            return try await fetchFromSupabaseView(date: date, configurationId: configurationId)
-        }
-    }
-    
-    private func fetchFromSupabaseView(date: String, configurationId: String) async throws -> SalesData {
-        struct ViewRow: Decodable {
-            let loc_ref: String
-            let location_name: String
-            let total_sales: Double
-            let total_tickets: Int
+        struct ApiResponse: Decodable {
+            struct DailyTotal: Decodable {
+                let locRef: String
+                let totalTax: Double?
+                let salesAmount: Double
+                let ticketCount: Int
+                let locationName: String
+            }
+            let totalTax: Double?
+            let totalSales: Double
+            let totalTickets: Int?
+            let dailyTotals: [DailyTotal]
         }
 
+        struct Row: Decodable { let api_response: ApiResponse }
+
         #if DEBUG
-        print("[Supabase] Query daily_sales_cache_bylocref_view date=\(date) config=\(configurationId.prefix(8)))")
+        print("[Supabase] Query daily_sales_cache_bylocref date=\(date) config=\(configurationId.prefix(8)))")
         #endif
-        let rows: [ViewRow] = try await client
+        let rows: [Row] = try await client
             .schema("public")
-            .from("daily_sales_cache_bylocref_view")
-            .select("loc_ref, location_name, total_sales, total_tickets")
+            .from("daily_sales_cache_bylocref")
+            .select("api_response")
             .eq("configuration_id", value: configurationId)
             .eq("business_date", value: date)
+            .limit(1)
             .execute()
             .value
 
         #if DEBUG
         print("[Supabase] rows fetched: \(rows.count)")
         #endif
-        guard !rows.isEmpty else { throw DataServiceError.noDataFound(date) }
+        guard let first = rows.first else { throw DataServiceError.noDataFound(date) }
 
-        let revenue = rows.reduce(0.0) { $0 + $1.total_sales }
-        let orders = rows.reduce(0) { $0 + $1.total_tickets }
-        let top: [TopLocation] = rows
-            .sorted(by: { $0.total_sales > $1.total_sales })
-            .map { TopLocation(code: $0.loc_ref, name: $0.location_name, revenue: $0.total_sales, orders: $0.total_tickets) }
+        let api = first.api_response
+        let revenue = api.totalSales
+        let orders = api.totalTickets ?? api.dailyTotals.reduce(0) { $0 + $1.ticketCount }
+        let top: [TopLocation] = api.dailyTotals
+            .sorted(by: { $0.salesAmount > $1.salesAmount })
+            .map { TopLocation(code: $0.locRef, name: $0.locationName, revenue: $0.salesAmount, orders: $0.ticketCount) }
         let conversion = 0.0 // non disponibile nel payload; lasciamo 0 per ora
         #if DEBUG
         print("[Supabase] Parsed revenue=\(revenue) orders=\(orders) topCount=\(top.count)")
         #endif
         return SalesData(revenue: revenue, orders: orders, conversion: conversion, topLocations: top)
     }
-    
-    private func fetchFromDeviceMemory(date: String, configurationId: String) async throws -> SalesData {
-        guard let configUUID = UUID(uuidString: configurationId) else { 
-            throw NSError(domain: "DataService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid configuration id"]) 
-        }
-        
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        guard let businessDate = dateFormatter.date(from: date) else {
-            throw NSError(domain: "DataService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid date format"])
-        }
-        
-        // Ottieni org_identifier dalla configurazione
-        let orgIdentifier = try await getOrgIdentifier(for: configUUID)
-        
-        let (revenue, orders, locations) = DeviceMemoryManager.shared.fetchSalesData(
-            org: orgIdentifier,
-            date: businessDate,
-            configId: configUUID
-        )
-        
-        // Converti LocationData in TopLocation
-        let topLocations = locations
-            .sorted(by: { $0.revenue > $1.revenue })
-            .map { TopLocation(code: $0.locRef, name: $0.name, revenue: $0.revenue, orders: $0.orders) }
-        
-        #if DEBUG
-        print("[DeviceMemory] Fetched revenue=\(revenue) orders=\(orders) topCount=\(topLocations.count)")
-        #endif
-        
-        return SalesData(revenue: revenue, orders: orders, conversion: 0.0, topLocations: topLocations)
-    }
-    
-    private func getOrgIdentifier(for configId: UUID) async throws -> String {
-        struct ConfigRow: Decodable {
-            let org_identifier: String
-        }
-        
-        let rows: [ConfigRow] = try await client
-            .from("biapi_configurations")
-            .select("org_identifier")
-            .eq("id", value: configId.uuidString)
-            .limit(1)
-            .execute()
-            .value
-        
-        guard let config = rows.first else {
-            throw NSError(domain: "DataService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Configuration not found"])
-        }
-        
-        return config.org_identifier
-    }
-    
-    private func fetchWeeklyFromDeviceMemory(dates: [Date], configurationId: String) async throws -> WeeklySeries {
-        // Recupera org_identifier dalla configurazione
-        let orgIdentifier = try await getOrgIdentifier(for: UUID(uuidString: configurationId)!)
-        
-        // Usa DeviceMemoryManager per leggere le serie settimanali
-        return try await DeviceMemoryManager.shared.fetchWeeklySeries(
-            org: orgIdentifier,
-            dates: dates,
-            configId: UUID(uuidString: configurationId)!
-        )
-    }
 }
 
 extension DataService {
     fileprivate func fetchWeeklyFromSupabase(dates: [Date], configurationId: String) async throws -> WeeklySeries {
-        struct ViewRow: Decodable {
-            let business_date: String
-            let loc_ref: String
-            let total_sales: Double
+        struct ApiResponse: Decodable {
+            struct DailyTotal: Decodable {
+                let locRef: String
+                let salesAmount: Double
+                let locationName: String
+            }
+            let totalSales: Double
+            let dailyTotals: [DailyTotal]
         }
+        struct Row: Decodable { let business_date: String; let api_response: ApiResponse }
 
         let start = Self.formatter.string(from: dates.first!)
         let end = Self.formatter.string(from: dates.last!)
         #if DEBUG
         print("[Supabase] Weekly query date=\(start)..\(end) config=\(configurationId.prefix(8)))")
         #endif
-        let rows: [ViewRow] = try await client
+        let rows: [Row] = try await client
             .schema("public")
-            .from("daily_sales_cache_bylocref_view")
-            .select("business_date, loc_ref, total_sales")
+            .from("daily_sales_cache_bylocref")
+            .select("business_date, api_response")
             .eq("configuration_id", value: configurationId)
             .gte("business_date", value: start)
             .lte("business_date", value: end)
@@ -266,13 +191,12 @@ extension DataService {
         var byLocMap: [String: [String: Double]] = [:] // locRef -> (dateStr -> sales)
 
         for row in rows {
-            // Aggregate total sales per date
-            allMap[row.business_date, default: 0] += row.total_sales
-            
-            // Aggregate sales per location per date
-            var perDate = byLocMap[row.loc_ref] ?? [:]
-            perDate[row.business_date, default: 0] += row.total_sales
-            byLocMap[row.loc_ref] = perDate
+            allMap[row.business_date] = row.api_response.totalSales
+            for dt in row.api_response.dailyTotals {
+                var perDate = byLocMap[dt.locRef] ?? [:]
+                perDate[row.business_date] = dt.salesAmount
+                byLocMap[dt.locRef] = perDate
+            }
         }
 
         let seriesAll: [DailyPoint] = dates.map { d in

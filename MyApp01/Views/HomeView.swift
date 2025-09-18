@@ -42,9 +42,6 @@ struct HomeView: View {
     @State private var navigationPath = NavigationPath()
     // Sheet state for full screen views
     @State private var showingSalesByLocation = false
-    @State private var showingMemoryExplorer = false
-    // Device Memory Flag
-    @State private var useDeviceMemoryOnly: Bool = false
     // Navigation
     private     enum Route: Hashable {
         case locations
@@ -74,20 +71,6 @@ struct HomeView: View {
                                     .monospaced()
                                 
                                 Spacer()
-                                
-                                // Device Memory Toggle
-                                Image(systemName: useDeviceMemoryOnly ? "memorychip.fill" : "memorychip")
-                                    .foregroundColor(useDeviceMemoryOnly ? .blue : .secondary)
-                                    .onTapGesture {
-                                        toggleDeviceMemoryFlag()
-                                    }
-                                    .onLongPressGesture {
-                                        // Long tap: apri Memory Explorer
-                                        if let config = selectedConfiguration, let uid = userId {
-                                            showingMemoryExplorer = true
-                                        }
-                                    }
-                                    .disabled(isRefreshing)
                                 
                                 Button {
                                     Task { await manualRefresh() }
@@ -306,7 +289,7 @@ struct HomeView: View {
                 switch route {
                 case .locations:
                     if let config = selectedConfiguration {
-                        LocationsView(configurationId: config.id, date: selectedDate, userId: userId!, initialLocations: topLocations)
+                        LocationsView(configurationId: config.id, date: selectedDate, initialLocations: topLocations)
                     } else {
                         Text("Seleziona una configurazione")
                     }
@@ -355,14 +338,6 @@ struct HomeView: View {
                         totalRevenue: revenue,
                         totalOrders: orders,
                         locationCount: locationCount
-                    )
-                }
-            }
-            .sheet(isPresented: $showingMemoryExplorer) {
-                if let config = selectedConfiguration, let uid = userId {
-                    MemoryExplorerView(
-                        configurationId: config.id,
-                        userId: uid
                     )
                 }
             }
@@ -636,8 +611,8 @@ extension HomeView {
             }
             let configId = config.id
             // Load sequentially to minimize cancellation races in refreshable
-            let data = try await DataService.shared.fetchSales(businessDate: selectedDate, userId: userId!.uuidString, configurationId: configId)
-            let series = try await DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: configId, userId: userId!)
+            let data = try await DataService.shared.fetchSales(businessDate: selectedDate, userId: uid.uuidString, configurationId: configId)
+            let series = try await DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: configId)
             revenue = data.revenue
             orders = data.orders
             topLocations = data.topLocations
@@ -690,7 +665,7 @@ extension HomeView {
         do {
             // Refresh both hourly data and weekly series since they read from Supabase
             async let hourlyTask = TicketService.shared.fetchHourlySales(date: selectedDate, configurationId: config.id, locRef: selectedLocCode)
-            async let weeklyTask = DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: config.id, userId: userId!)
+            async let weeklyTask = DataService.shared.fetchWeeklySeries(endingAt: selectedDate, configurationId: config.id)
             
             let (hp, series) = try await (hourlyTask, weeklyTask)
             hourlyPoints = hp
@@ -1198,13 +1173,11 @@ extension HomeView {
             do {
                 let uid = try await ConfigurationService.shared.getCurrentUserId()
                 userId = uid
-                loadDeviceMemoryFlag() // Carica il flag dopo aver ottenuto l'userId
             } catch {
                 // Fallback for simulator/dev flows without real auth
                 #if targetEnvironment(simulator)
                 // Use fixed dev user + configuration for simulator-only mock
                 userId = UUID(uuidString: "7abe917e-2716-46d8-aeae-98398097a70d")
-                loadDeviceMemoryFlag() // Carica il flag anche per il simulatore
                 // Use previous dev config as fallback to keep simulator UX working
                 let mockCfg = BiapiConfiguration(
                     id: "9f79dccf-a6b2-4ce3-b4b4-74c7cc309f44",
@@ -1340,22 +1313,5 @@ extension HomeView {
                 }
             }
         }
-    }
-    
-    // MARK: - Device Memory Flag Management
-    
-    private func loadDeviceMemoryFlag() {
-        guard let userId = userId else { return }
-        useDeviceMemoryOnly = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userId)
-    }
-    
-    private func toggleDeviceMemoryFlag() {
-        guard let userId = userId else { return }
-        useDeviceMemoryOnly.toggle()
-        DeviceMemoryManager.setDeviceMemoryOnly(useDeviceMemoryOnly, for: userId)
-        
-        // Mostra un feedback visivo
-        let message = useDeviceMemoryOnly ? "Modalità memoria device attivata" : "Modalità Supabase attivata"
-        print("🔧 [UI] \(message)")
     }
 }

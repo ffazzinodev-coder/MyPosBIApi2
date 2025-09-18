@@ -70,18 +70,8 @@ final class RefreshService {
 
     let locRefs = try await fetchLocationRefs(configuration: cfg, token: token)
     await MainActor.run { progress?(0, locRefs.count, nil) } // inform UI about total locations
-    
-    // CONTROLLO FLAG: Device Memory vs Supabase
-    let useDeviceMemory = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userId)
-    print("🔄 [REFRESH] Using \(useDeviceMemory ? "DEVICE MEMORY" : "SUPABASE") for data storage")
-    
-    // Preload curUTC (da memoria del device o da Supabase)
-    let curUTCMap: [String: String]
-    if useDeviceMemory {
-      curUTCMap = DeviceMemoryManager.shared.loadCurUTCMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
-    } else {
-      curUTCMap = try await self.loadCurUTCMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
-    }
+    // Preload only curUTC (single pass, chunked)
+    let curUTCMap = try await self.loadCurUTCMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: locRefs)
     var aggregate: [String: (sales: Double, tickets: Int, name: String)] = [:]
 
     // Legacy/Oracle mode: TaskGroup over all locations (no batches)
@@ -138,7 +128,7 @@ final class RefreshService {
       }
     }
 
-    // Phase 2: persist data (to memory or Supabase) after all Oracle calls complete
+    // Phase 2: persist to Supabase after all Oracle calls complete
     // Build upserts by merging with existing cache only for locations that changed
     let changedLocs = Array(Set(oracleResults.map { $0.locRef }))
     
@@ -147,14 +137,7 @@ final class RefreshService {
       progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__LOADING_CACHE__", name: "Caricamento cache esistente...", sales: 0, tickets: 0))
     }
     
-    // Carica cache esistente (da memoria del device o da Supabase)
-    var existingMap: [String: [GuestCheck]]
-    if useDeviceMemory {
-      let (_, checksMap) = DeviceMemoryManager.shared.loadExistingCache(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: changedLocs)
-      existingMap = checksMap
-    } else {
-      existingMap = try await self.loadExistingChecksMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: changedLocs)
-    }
+    var existingMap = try await self.loadExistingChecksMap(org: cfg.org_identifier, date: date, configId: cfg.id, locRefs: changedLocs)
     var allUpserts: [CacheInsert] = []
     var finalAggregateForUI: [String:(sales: Double, tickets: Int, name: String)] = [:]
     
@@ -212,14 +195,7 @@ final class RefreshService {
       progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__FINALIZING__", name: "Finalizzazione aggregati...", sales: 0, tickets: 0))
     }
     
-    // Carica aggregato esistente (da memoria del device o da Supabase)
-    let existingAgg: [String: (sales: Double, tickets: Int, name: String)]
-    if useDeviceMemory {
-      existingAgg = DeviceMemoryManager.shared.loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
-    } else {
-      existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
-    }
-    
+    let existingAgg = try await loadExistingAggregate(org: cfg.org_identifier, date: date, configId: cfg.id)
     var completeAggregate = existingAgg
     for (k, v) in finalAggregateForUI {
       completeAggregate[k] = v
@@ -237,63 +213,34 @@ final class RefreshService {
       }
     }
     
-    // Persist data (to memory or Supabase)
-    if useDeviceMemory {
-      // Salva in memoria del device
-      await MainActor.run {
-        progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__MEMORY_SAVE__", name: "Salvataggio in memoria...", sales: 0, tickets: 0))
-      }
-      
-      var newCurUTCMap: [String: String] = [:]
-      var newGuestChecksMap: [String: [GuestCheck]] = [:]
-      
-      for item in oracleResults {
-        newCurUTCMap[item.locRef] = item.curUTC
-        newGuestChecksMap[item.locRef] = item.checks
-      }
-      
-      DeviceMemoryManager.shared.saveCache(
-        org: cfg.org_identifier,
-        date: date,
-        configId: cfg.id,
-        curUTCMap: newCurUTCMap,
-        guestChecksMap: newGuestChecksMap,
-        aggregateMap: completeAggregate
-      )
-      print("✅ [REFRESH] Data saved to device memory")
-    } else {
-      // Salva su Supabase (codice esistente)
-      await MainActor.run {
-        progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__DB_WRITE__", name: "DB_WRITE", sales: 0, tickets: 0))
-      }
-      
-      if !allUpserts.isEmpty {
-        // Mark UI that DB write phase is starting (already sent an initial sentinel above, keep it)
-        let chunks = allUpserts.chunked(into: 25)
-        var written = 0
-        let total = allUpserts.count
-        for (idx, chunk) in chunks.enumerated() {
-          // Report attempt start for this chunk so UI switches to writing state immediately
-          let chunkLabel = "\(idx+1)/\(chunks.count)"
+    // Notify UI: moving to DB write phase
+    await MainActor.run {
+      progress?(locRefs.count, locRefs.count, LocationProgress(locRef: "__DB_WRITE__", name: "DB_WRITE", sales: 0, tickets: 0))
+    }
+    if !allUpserts.isEmpty {
+      // Mark UI that DB write phase is starting (already sent an initial sentinel above, keep it)
+      let chunks = allUpserts.chunked(into: 25)
+      var written = 0
+      let total = allUpserts.count
+      for (idx, chunk) in chunks.enumerated() {
+        // Report attempt start for this chunk so UI switches to writing state immediately
+        let chunkLabel = "\(idx+1)/\(chunks.count)"
+        await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
+        do {
+          print("🔄 [REFRESH] Upserting chunk \(idx+1)/\(chunks.count) items=\(chunk.count)")
+          try await self.bulkUpsertGuestChecksCache(entries: chunk)
+          written += chunk.count
           await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
-          do {
-            print("🔄 [REFRESH] Upserting chunk \(idx+1)/\(chunks.count) items=\(chunk.count)")
-            try await self.bulkUpsertGuestChecksCache(entries: chunk)
-            written += chunk.count
-            await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
-          } catch {
-            // Log and continue; still notify UI so it shows progress attempts
-            print("❌ [REFRESH] Upsert chunk \(idx+1) failed: \(error.localizedDescription) — continuing with next chunk")
-            await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
-          }
+        } catch {
+          // Log and continue; still notify UI so it shows progress attempts
+          print("❌ [REFRESH] Upsert chunk \(idx+1) failed: \(error.localizedDescription) — continuing with next chunk")
+          await MainActor.run { progress?(written, total, LocationProgress(locRef: "__DB_WRITE_CHUNK_\(idx+1)__", name: chunkLabel, sales: Double(written), tickets: 0)) }
         }
       }
-      // Save final aggregate once (using the complete aggregate we already calculated)
-      try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: completeAggregate)
-      print("✅ [REFRESH] Data saved to Supabase")
     }
-    
-    print("✅ [REFRESH] Completed manual refresh. Locations=\(locRefs.count) aggregates=\(completeAggregate.count)")
+    // Save final aggregate once (using the complete aggregate we already calculated)
+    try await saveAggregate(org: cfg.org_identifier, date: date, configId: cfg.id, aggregate: completeAggregate)
+    print("✅ [REFRESH] Completed manual refresh. Locations=\(locRefs.count) aggregates=\(aggregate.count)")
   }
 
   // MARK: - Supabase helpers
@@ -547,25 +494,18 @@ final class RefreshService {
 
   private func loadExistingAggregate(org: String, date: Date, configId: UUID) async throws -> [String:(sales: Double, tickets: Int, name: String)] {
     let day = Self.busDateString(date)
-    struct ViewRow: Decodable {
-      let loc_ref: String
-      let location_name: String
-      let total_sales: Double
-      let total_tickets: Int
-    }
-    
-    let rows: [ViewRow] = try await client
-      .from("daily_sales_cache_bylocref_view")
-      .select("loc_ref, location_name, total_sales, total_tickets")
+    let resp = try await client
+      .from("daily_sales_cache_bylocref")
+      .select("api_response")
       .eq("org_identifier", value: org)
       .eq("business_date", value: day)
       .eq("configuration_id", value: configId.uuidString)
+      .limit(1)
       .execute()
-      .value
-    
+    guard let arr = try JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]], let row = arr.first, let api = row["api_response"] as? [String: Any], let dts = api["dailyTotals"] as? [[String: Any]] else { return [:] }
     var map: [String:(Double, Int, String)] = [:]
-    for row in rows {
-      map[row.loc_ref] = (row.total_sales, row.total_tickets, row.location_name)
+    for d in dts {
+      if let lr = d["locRef"] as? String, let s = d["salesAmount"] as? Double, let t = d["ticketCount"] as? Int, let nm = d["locationName"] as? String { map[lr] = (s,t,nm) }
     }
     print("🔄 [REFRESH] Loaded existing aggregate for \(map.count) locations")
     return map

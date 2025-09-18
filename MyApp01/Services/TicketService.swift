@@ -55,57 +55,32 @@ final class TicketService {
         return tok
     }
 
-    func fetchLocationsAndTotals(date: Date, configurationId: String, userId: UUID) async throws -> [TopLocation] {
-        // CONTROLLO FLAG: Device Memory vs Supabase
-        let useDeviceMemory = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userId)
-        
-        if useDeviceMemory {
-            // Leggi da memoria del device
-            return try await fetchLocationsAndTotalsFromMemory(date: date, configurationId: configurationId)
-        } else {
-            // Leggi da Supabase (codice esistente)
-            return try await fetchLocationsAndTotalsFromSupabase(date: date, configurationId: configurationId)
+    func fetchLocationsAndTotals(date: Date, configurationId: String) async throws -> [TopLocation] {
+        struct ApiResponse: Decodable {
+            struct DailyTotal: Decodable {
+                let locRef: String
+                let salesAmount: Double
+                let ticketCount: Int
+                let locationName: String
+            }
+            let dailyTotals: [DailyTotal]
         }
-    }
-    
-    private func fetchLocationsAndTotalsFromSupabase(date: Date, configurationId: String) async throws -> [TopLocation] {
-        struct ViewRow: Decodable {
-            let loc_ref: String
-            let location_name: String
-            let total_sales: Double
-            let total_tickets: Int
-        }
+        struct Row: Decodable { let api_response: ApiResponse }
 
         let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: date)
-        let rows: [ViewRow] = try await client
-            .from("daily_sales_cache_bylocref_view")
-            .select("loc_ref, location_name, total_sales, total_tickets")
+        let rows: [Row] = try await client
+            .from("daily_sales_cache_bylocref")
+            .select("api_response")
             .eq("configuration_id", value: configurationId)
             .eq("business_date", value: day)
+            .limit(1)
             .execute()
             .value
-        return rows
-            .sorted(by: { $0.total_sales > $1.total_sales })
-            .map { TopLocation(code: $0.loc_ref, name: $0.location_name, revenue: $0.total_sales, orders: $0.total_tickets) }
-    }
-    
-    private func fetchLocationsAndTotalsFromMemory(date: Date, configurationId: String) async throws -> [TopLocation] {
-        guard let configUUID = UUID(uuidString: configurationId) else { 
-            throw NSError(domain: "TicketService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid configuration id"]) 
-        }
-        
-        // Ottieni org_identifier dalla configurazione
-        let orgIdentifier = try await getOrgIdentifier(for: configUUID)
-        
-        let memoryLocations = DeviceMemoryManager.shared.fetchLocationsAndTotals(
-            org: orgIdentifier,
-            date: date,
-            configId: configUUID
-        )
-        
-        // Converti da DeviceMemoryManager.TopLocation a TicketService.TopLocation
-        return memoryLocations.map { TopLocation(code: $0.locRef, name: $0.name, revenue: $0.revenue, orders: $0.orders) }
+        guard let api = rows.first?.api_response else { return [] }
+        return api.dailyTotals
+            .sorted(by: { $0.salesAmount > $1.salesAmount })
+            .map { TopLocation(code: $0.locRef, name: $0.locationName, revenue: $0.salesAmount, orders: $0.ticketCount) }
     }
 
     func fetchTickets(date: Date, configurationId: String, locRef: String) async throws -> [TicketSummary] {
@@ -186,81 +161,32 @@ final class TicketService {
 
 
     /// Full-day revenue for a date, optionally for a single location.
-    func fetchFullDayRevenue(date: Date, configurationId: String, userId: UUID, locRef: String? = nil) async throws -> Double {
-        // CONTROLLO FLAG: Device Memory vs Supabase
-        let useDeviceMemory = DeviceMemoryManager.isDeviceMemoryOnlyEnabled(for: userId)
-        
-        if useDeviceMemory {
-            // Leggi da memoria del device
-            return try await fetchFullDayRevenueFromMemory(date: date, configurationId: configurationId, locRef: locRef)
-        } else {
-            // Leggi da Supabase (codice esistente)
-            return try await fetchFullDayRevenueFromSupabase(date: date, configurationId: configurationId, locRef: locRef)
+    func fetchFullDayRevenue(date: Date, configurationId: String, locRef: String? = nil) async throws -> Double {
+        struct ApiResponse: Decodable {
+            struct DailyTotal: Decodable {
+                let locRef: String
+                let salesAmount: Double
+            }
+            let totalSales: Double
+            let dailyTotals: [DailyTotal]
         }
-    }
-    
-    private func fetchFullDayRevenueFromSupabase(date: Date, configurationId: String, locRef: String? = nil) async throws -> Double {
-        struct ViewRow: Decodable {
-            let loc_ref: String
-            let total_sales: Double
-        }
-        
+        struct Row: Decodable { let api_response: ApiResponse }
         let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: date)
-        
-        var query = client
-            .from("daily_sales_cache_bylocref_view")
-            .select("loc_ref, total_sales")
+        let rows: [Row] = try await client
+            .from("daily_sales_cache_bylocref")
+            .select("api_response")
             .eq("configuration_id", value: configurationId)
             .eq("business_date", value: day)
-        
-        if let locRef, !locRef.isEmpty {
-            query = query.eq("loc_ref", value: locRef)
-        }
-        
-        let rows: [ViewRow] = try await query.execute().value
-        
-        if let locRef, !locRef.isEmpty {
-            return rows.first?.total_sales ?? 0
-        } else {
-            return rows.reduce(0.0) { $0 + $1.total_sales }
-        }
-    }
-    
-    private func fetchFullDayRevenueFromMemory(date: Date, configurationId: String, locRef: String? = nil) async throws -> Double {
-        guard let configUUID = UUID(uuidString: configurationId) else { 
-            throw NSError(domain: "TicketService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid configuration id"]) 
-        }
-        
-        // Ottieni org_identifier dalla configurazione
-        let orgIdentifier = try await getOrgIdentifier(for: configUUID)
-        
-        return DeviceMemoryManager.shared.fetchFullDayRevenue(
-            org: orgIdentifier,
-            date: date,
-            configId: configUUID,
-            locRef: locRef
-        )
-    }
-    
-    private func getOrgIdentifier(for configId: UUID) async throws -> String {
-        struct ConfigRow: Decodable {
-            let org_identifier: String
-        }
-        
-        let rows: [ConfigRow] = try await client
-            .from("biapi_configurations")
-            .select("org_identifier")
-            .eq("id", value: configId.uuidString)
             .limit(1)
             .execute()
             .value
-        
-        guard let config = rows.first else {
-            throw NSError(domain: "TicketService", code: 0, userInfo: [NSLocalizedDescriptionKey: "Configuration not found"])
+        guard let api = rows.first?.api_response else { return 0 }
+        if let locRef, !locRef.isEmpty {
+            return api.dailyTotals.first(where: { $0.locRef == locRef })?.salesAmount ?? 0
+        } else {
+            return api.totalSales
         }
-        
-        return config.org_identifier
     }
 
     struct OrderTypeMappingRow: Decodable { let order_type_num: Int; let order_type_group: String }
