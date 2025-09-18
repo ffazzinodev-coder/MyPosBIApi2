@@ -146,6 +146,7 @@ final class AuthService: NSObject {
     }
 
     // MARK: - Google Sign In -> Supabase
+    @MainActor
     func signInWithGoogle() async throws -> String? {
         #if canImport(GoogleSignIn)
         // Find a presenter
@@ -153,8 +154,10 @@ final class AuthService: NSObject {
               let presenter = await windowScene.windows.first?.rootViewController else {
             throw AuthError.unknown
         }
-        // Start Google flow
+        
+        // Start Google flow - now guaranteed to be on main thread
         let result = try await GIDSignIn.sharedInstance.signIn(withPresenting: presenter)
+        
         guard let idToken = result.user.idToken?.tokenString else { throw AuthError.unknown }
         let accessToken = result.user.accessToken.tokenString
         // Exchange with Supabase
