@@ -3,6 +3,7 @@ import SwiftUI
 struct LocationsView: View {
     let configurationId: String
     let date: Date
+    let userId: UUID
     var initialLocations: [TopLocation] = []
 
     @State private var locations: [TopLocation] = []
@@ -67,7 +68,7 @@ struct LocationsView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            let latest = try await TicketService.shared.fetchLocationsAndTotals(date: date, configurationId: configurationId)
+            let latest = try await TicketService.shared.fetchLocationsAndTotals(date: date, configurationId: configurationId, userId: userId)
             locations = latest
         } catch {
             if locations.isEmpty { self.error = error.localizedDescription }
